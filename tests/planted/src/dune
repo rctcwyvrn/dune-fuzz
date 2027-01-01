@@ -1,0 +1,5 @@
+(library
+ (name planted)
+ (libraries core expect_test_helpers_core)
+ (preprocess
+  (pps ppx_jane ppx_quick_test)))

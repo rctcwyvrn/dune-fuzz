@@ -1,0 +1,194 @@
+--- a/src/splittable_random.ml
++++ b/src/splittable_random.ml
+@@ -86,6 +86,9 @@ let[@inline always] popcount x = unbox_int64 (Int64.popcount (box_int64 x))
+ type t =
+   { mutable seed : Basement.Int64_u.t
+   ; odd_gamma : Basement.Int64_u.t
++  ; bytes : string (* fuzzer input: draws come from here until it runs out *)
++  ; mutable pos : int
++  ; mutable records : string list (* see [take_records] *)
+   }
+ 
+ (* Alias used below when [t] is shadowed. *)
+@@ -95,13 +98,52 @@ let golden_gamma = 0x9e37_79b9_7f4a_7c15L
+ 
+ let of_int seed : t =
+   let seed = Int64_u.of_int seed in
+-  { seed; odd_gamma = golden_gamma }
++  { seed; odd_gamma = golden_gamma; bytes = ""; pos = 0; records = [] }
++;;
++
++(* AFL++'s mutator in mutator/sequence.c has it too. *)
++let record_marker = "\x5a\xa5"
++
++(* The fallback seed must not depend on [bytes]: if it did, every mutation would change
++   every draw past the end, and the fuzzer could not build on what it has found. *)
++let of_bytes input : t =
++  let marks = String.substr_index_all input ~may_overlap:false ~pattern:record_marker in
++  let bytes = String.prefix input (Option.value (List.hd marks) ~default:(String.length input)) in
++  let rec split = function
++    | [] -> []
++    | mark :: marks ->
++      let pos = Int.O.(mark + String.length record_marker) in
++      let stop = Option.value (List.hd marks) ~default:(String.length input) in
++      String.sub input ~pos ~len:Int.O.(stop - pos) :: split marks
++  in
++  { (of_int 0) with bytes; pos = 0; records = split marks }
++;;
++
++let take_records t =
++  let records = t.records in
++  t.records <- [];
++  records
+ ;;
+ 
+-let copy { seed; odd_gamma } = { seed; odd_gamma }
++let[@inline] has_bytes t = Int.O.(t.pos < String.length t.bytes)
+ 
+-let copy_into_capsule { seed; odd_gamma } =
+-  Capsule_prim.Data.create (fun () -> { seed; odd_gamma })
++(* Little-endian; a short read at the end of the input is zero-extended. *)
++let take_bytes t n =
++  let stop = Int.min (String.length t.bytes) (Int.O.( + ) t.pos n) in
++  let r = ref 0L in
++  for i = Int.pred stop downto t.pos do
++    r := Int64.O.((!r lsl 8) lor Int64.of_int (Char.to_int t.bytes.[i]))
++  done;
++  t.pos <- stop;
++  unbox_int64 !r
++;;
++
++let copy { seed; odd_gamma; bytes; pos; records } =
++  { seed; odd_gamma; bytes; pos; records }
++;;
++
++let copy_into_capsule { seed; odd_gamma; bytes; pos; records } =
++  Capsule_prim.Data.create (fun () -> { seed; odd_gamma; bytes; pos; records })
+ ;;
+ 
+ let[@inline] mix_bits z n = z lxor (z lsr n)
+@@ -153,7 +195,7 @@ let[@inline] random_int64 random_state =
+ let of_seed_and_gamma ~seed ~gamma : t =
+   let seed = mix64 seed in
+   let odd_gamma = mix_odd_gamma gamma in
+-  { seed; odd_gamma }
++  { seed; odd_gamma; bytes = ""; pos = 0; records = [] }
+ ;;
+ 
+ let create random_state : t =
+@@ -162,19 +204,30 @@ let create random_state : t =
+   of_seed_and_gamma ~seed ~gamma
+ ;;
+ 
++(* The new state is a plain PRNG: generated functions copy it on every call, and must
++   return the same result for the same argument. *)
++let split_seed t = if has_bytes t then take_bytes t 8 else next_seed t
++
+ let split t : t =
+-  let seed = next_seed t in
++  let seed = split_seed t in
+   let gamma = next_seed t in
+   of_seed_and_gamma ~seed ~gamma
+ ;;
+ 
+ let split_into_capsule t =
+-  let seed = next_seed t in
++  let seed = split_seed t in
+   let gamma = next_seed t in
+   Capsule_prim.Data.create (fun () -> of_seed_and_gamma ~seed ~gamma)
+ ;;
+ 
+-let next_int64 t = mix64 (next_seed t)
++let next_int64 t = if has_bytes t then take_bytes t 8 else mix64 (next_seed t)
++
++let detach t =
++  if has_bytes t
++  then of_seed_and_gamma ~seed:(take_bytes t 2) ~gamma:golden_gamma
++  else t
++;;
++
+ 
+ (* [perturb] is not from any external source, but provides a way to mix in external
+    entropy with a pseudo-random state. *)
+@@ -183,7 +236,9 @@ let perturb t salt =
+   t.seed <- next
+ ;;
+ 
+-let bool state = is_odd (next_int64 state)
++let bool state =
++  is_odd (if has_bytes state then take_bytes state 1 else next_int64 state)
++;;
+ 
+ (* We abuse terminology and refer to individual values as biased or unbiased. More
+    properly, what is unbiased is the sampler that results if we keep only these "unbiased"
+@@ -222,6 +277,17 @@ let rec int64_u_between state ~lo ~hi =
+   if lo <= draw && draw <= hi then draw else int64_u_between state ~lo ~hi
+ ;;
+ 
++let bytes_to_represent maximum =
++  let rec loop n rest = if rest = 0L then n else loop (Int.succ n) (rest lsr 8) in
++  loop 0 maximum
++;;
++
++(* Use only as many bytes as the range needs. The slight bias is harmless when fuzzing. *)
++let int64_u_from_bytes state maximum =
++  let draw = take_bytes state (bytes_to_represent maximum) land Int64_u.max_value in
++  Int64_u.rem draw (Int64_u.succ maximum)
++;;
++
+ let rec int64_u_non_negative_up_to state maximum =
+   let draw = next_int64 state land Int64_u.max_value in
+   let remainder = Int64_u.rem draw (Int64_u.succ maximum) in
+@@ -244,7 +310,11 @@ let int64_u state ~lo ~hi =
+   if diff = Int64_u.max_value
+   then (next_int64 state land Int64_u.max_value) + lo
+   else if diff >= 0L
+-  then int64_u_non_negative_up_to state diff + lo
++  then
++    (if has_bytes state
++     then int64_u_from_bytes state diff
++     else int64_u_non_negative_up_to state diff)
++    + lo
+   else int64_u_between state ~lo ~hi
+ [@@zero_alloc]
+ ;;
+@@ -326,7 +396,13 @@ let%test_unit "unit_float_from_int64" =
+   assert (unit_float_from_int64 0xffff_ffff_ffff_ffffL = 1.0 - double_ulp)
+ ;;
+ 
+-let[@inline] unit_float_u state = unit_float_from_int64_u (next_int64 state)
++(* Generators make most of their choices with floats, so spend only two bytes
++   on one. The low bits are pseudo-random. *)
++let[@inline] unit_float_u state =
++  unit_float_from_int64_u
++    (if has_bytes state
++     then (take_bytes state 2 * 0x1_0000_0000_0000L) lor (mix64 (next_seed state) lsr 16)
++     else next_int64 state)
+ [@@zero_alloc]
+ ;;
+ 
+--- a/src/splittable_random.mli
++++ b/src/splittable_random.mli
+@@ -33,6 +33,22 @@ val create : Random.State.t -> t
+     integer. *)
+ val of_int : int -> t
+ 
++(** Create a [t] whose draws are read from the given bytes, so that small changes to the
++    bytes make small changes to the values drawn. Once the bytes run out it continues
++    pseudo-randomly from a fixed seed. [split] returns an ordinary pseudo-random
++    state. For fuzzing. *)
++val of_bytes : string -> t
++
++(** The bytes given to [of_bytes] can end in records, each after a [5a a5] marker, that are
++    not used for draws. This returns them, the first time it is called. A list of
++    operations takes one per element, so that a fuzzer can change, add and remove elements
++    without affecting the others. *)
++val take_records : t -> string list
++
++(** [t] itself, unless it is reading from bytes: then a pseudo-random state seeded by the
++    next two. For choices that would use up a lot of input to little effect. *)
++val detach : t -> t
++
+ (** [perturb t salt] adds the entropy of [salt] to [t]. *)
+ val perturb : t -> int -> unit
+ 

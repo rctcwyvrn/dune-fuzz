@@ -1,0 +1,175 @@
+--- a/src/base_quickcheck.ml
++++ b/src/base_quickcheck.ml
+@@ -3,6 +3,7 @@ module Observer = Observer
+ module Shrinker = Shrinker
+ module Test = Test
+ module Export = Export
++module Fuzz_hook = Fuzz_hook
+ include Export
+ 
+ (**/**)
+--- /dev/null
++++ b/src/fuzz_hook.ml
+@@ -0,0 +1,7 @@
++open! Base
++
++type prepare = string -> unit -> unit Or_error.t
++
++let loop : (prepare -> unit) option ref = ref None
++let made_sequence = ref false
++let last_error : (unit -> string) ref = ref (fun () -> "")
+--- /dev/null
++++ b/src/fuzz_hook.mli
+@@ -0,0 +1,19 @@
++(** Lets a fuzzer take over [Test.run] and [Test.result]. [Test.with_sample] is left alone:
++    what it is used for is mostly not testing a property on each value. *)
++
++open! Base
++
++(** [prepare bytes] generates a test input from [bytes]. Applying the result runs the
++    property on that input, and shrinks it if the property fails. *)
++type prepare = string -> unit -> unit Or_error.t
++
++(** When set, quickcheck tests call this instead of running their usual trials. [examples]
++    are not run. *)
++val loop : (prepare -> unit) option ref
++
++(** Whether a generator has made a list out of [Splittable_random.take_records]. *)
++val made_sequence : bool ref
++
++(** [Test.result] cannot print its caller's errors. Callers can leave a description of the
++    latest one here for the fuzzer to print. *)
++val last_error : (unit -> string) ref
+--- a/src/generator.ml
++++ b/src/generator.ml
+@@ -312,6 +312,8 @@ let sizes ?(min_length = 0) ?(max_length = Int.max_value) () =
+     if len = 0
+     then []
+     else (
++      (* When fuzzing, keep the elements at the same place in the input whatever [len] is. *)
++      let random = Splittable_random.detach random in
+       let sizes = Array.init len ~f:(fun _ -> 0) in
+       let remaining = size - (len - min_length) in
+       let max_index = len - 1 in
+@@ -336,7 +338,7 @@ let or_null value_t = union [ map unit ~f:(fun () -> Null); map value_t ~f:Or_nu
+ let either fst_t snd_t = union [ map fst_t ~f:Either.first; map snd_t ~f:Either.second ]
+ let result ok_t err_t = map (either ok_t err_t) ~f:Result.of_either
+ 
+-let list_generic ?min_length ?max_length elt_gen =
++let list_from_draws ?min_length ?max_length elt_gen =
+   let open Syntax.Let_syntax in
+   let%bind sizes = sizes ?min_length ?max_length () in
+   List.map sizes ~f:(fun size -> with_size ~size elt_gen |> Maybe_portable.wrap)
+@@ -344,6 +346,27 @@ let list_generic ?min_length ?max_length elt_gen =
+   |> all
+ ;;
+ 
++(* When fuzzing, the first list whose length is not fixed gets a record of the input per
++   element. Lists within its elements are made the usual way, from the element's record. *)
++let list_generic ?(min_length = 0) ?(max_length = Int.max_value) elt_gen =
++  let from_draws = list_from_draws ~min_length ~max_length elt_gen in
++  create (fun ~size ~random ->
++    match
++      if min_length = max_length then [] else Splittable_random.take_records random
++    with
++    | [] -> generate from_draws ~size ~random
++    | records ->
++      Fuzz_hook.made_sequence := true;
++      let records = List.take records max_length in
++      let missing = max 0 (min_length - List.length records) in
++      (* Smaller than the list's, so that recursive generators end. *)
++      let size = max 0 (size - 1) in
++      List.map
++        (records @ List.init missing ~f:(fun _ -> ""))
++        ~f:(fun record ->
++          generate elt_gen ~size ~random:(Splittable_random.of_bytes record)))
++;;
++
+ let list elt_gen = list_generic elt_gen
+ let list_non_empty elt_gen = list_generic ~min_length:1 elt_gen
+ 
+--- a/src/test.ml
++++ b/src/test.ml
+@@ -99,6 +99,23 @@ let input_sequence ~config ~examples ~generator =
+      |> Sequence.map ~f:(fun size -> Generator.generate generator ~size ~random))
+ ;;
+ 
++(* The first byte picks the size, the rest drive the generator. *)
++let fuzz_generate ~config ~generator =
++  let sizes =
++    Sequence.take (Config.sizes config) (Int.min 256 (Config.test_count config))
++    |> Sequence.to_array
++  in
++  fun bytes ->
++    let size_index = if String.is_empty bytes then 0 else Char.to_int bytes.[0] in
++    let random = Splittable_random.of_bytes (String.drop_prefix bytes 1) in
++    Generator.generate generator ~size:sizes.(size_index % Array.length sizes) ~random
++;;
++
++(* A test that asks for no trials only wants its examples. *)
++let fuzz_loop ?(config = default_config) () =
++  if Config.test_count config = 0 then None else !Fuzz_hook.loop
++;;
++
+ let with_sample ~f ?(config = default_config) ?(examples = []) generator =
+   let sequence = input_sequence ~config ~examples ~generator in
+   f sequence
+@@ -121,16 +138,53 @@ let result (type a) ~f ?(config = default_config) ?(examples = []) m =
+   [@nontail]
+ ;;
+ 
++let result (type a) ~f ?config ?examples (module M : S with type t = a) =
++  match fuzz_loop ?config () with
++  | None -> result ~f ?config ?examples (module M)
++  | Some loop ->
++    let config = Option.value config ~default:default_config in
++    let generate = fuzz_generate ~config ~generator:M.quickcheck_generator in
++    loop (fun bytes ->
++      let input = generate bytes in
++      fun () ->
++        match f input with
++        | Ok () -> Ok ()
++        | Error error ->
++          let input, _ =
++            shrink_error ~shrinker:M.quickcheck_shrinker ~config ~f input error
++          in
++          Or_error.error_string
++            (Sexp.to_string_hum [%message "test failed" (input : M.t)]
++             ^ "\n"
++             ^ !Fuzz_hook.last_error ()));
++    Ok ()
++;;
++
+ let run (type a) ~f ?config ?examples (module M : S with type t = a) =
+   let f x =
+     Or_error.try_with_join ~backtrace:(Backtrace.Exn.am_recording ()) (fun () -> f x)
+     [@nontail]
+   in
+-  match result ~f ?config ?examples (module M) with
+-  | Ok () -> Ok ()
+-  | Error (input, error) ->
+-    Or_error.error_s
+-      [%message "Base_quickcheck.Test.run: test failed" (input : M.t) (error : Error.t)]
++  let or_error = function
++    | Ok () -> Ok ()
++    | Error (input, error) ->
++      Or_error.error_s
++        [%message "Base_quickcheck.Test.run: test failed" (input : M.t) (error : Error.t)]
++  in
++  match fuzz_loop ?config () with
++  | None -> or_error (result ~f ?config ?examples (module M))
++  | Some loop ->
++    let config = Option.value config ~default:default_config in
++    let generate = fuzz_generate ~config ~generator:M.quickcheck_generator in
++    loop (fun bytes ->
++      let input = generate bytes in
++      fun () ->
++        match f input with
++        | Ok () -> Ok ()
++        | Error error ->
++          or_error
++            (Error (shrink_error ~shrinker:M.quickcheck_shrinker ~config ~f input error)));
++    Ok ()
+ ;;
+ 
+ let with_sample_exn ~f ?config ?examples generator =

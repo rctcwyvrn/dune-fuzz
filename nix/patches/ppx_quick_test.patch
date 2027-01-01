@@ -1,0 +1,14 @@
+--- a/config/ppx_quick_test_config.ml
++++ b/config/ppx_quick_test_config.ml
+@@ -25,7 +25,10 @@
+             let crs = Atomic.get crs |> List.rev in
+             if List.is_empty crs
+             then result
+-            else Or_error.error_s [%sexp (crs : string list)])))
++            else Or_error.error_s [%sexp (crs : string list)])
++          |> Result.map_error ~f:(fun error ->
++            (Base_quickcheck.Fuzz_hook.last_error := fun () -> Error.to_string_hum error);
++            error)))
+ ;;
+ 
+ include Ppx_quick_test_runtime_lib.Make (struct

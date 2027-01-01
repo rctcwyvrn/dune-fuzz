@@ -1,0 +1,106 @@
+diff -ruN a5/asmcomp/afl_instrument.ml b5/asmcomp/afl_instrument.ml
+--- a5/asmcomp/afl_instrument.ml	2026-12-29 18:26:13.020415523 +0100
++++ b5/asmcomp/afl_instrument.ml	2026-12-29 18:26:13.053824752 +0100
+@@ -88,6 +88,54 @@
+     List.for_all is_simple args
+   | _ -> false
+ 
++(* A branch only tells whether a comparison held. AFL++'s value profiling also wants to know
++   how close it was, so hand both sides to runtime/afl.c if somebody listens. Comparisons
++   that a random input gets right soon, or that only look at the shape of a value, would
++   slow this down for nothing. *)
++let is_worth_observing a b =
++  let is_shape = function
++    | Cconst_int ((0 | 1 | 3), _) | Cconst_natint ((0n | 1n | 3n), _)
++    | Cconst_symbol _ -> true
++    (* The tag of a block. *)
++    | Cop (Cload { memory_chunk = Byte_unsigned; _ },
++           [Cop ((Cadda | Caddi), [_; Cconst_int (-8, _)], _)], _) -> true
++    | _ -> false
++  in
++  let is_constant = function
++    | Cconst_int _ | Cconst_natint _ -> true
++    | _ -> false
++  in
++  not (is_shape a || is_shape b || (is_constant a && is_constant b))
++
++let compare_hook = "caml_afl_compare_hook"
++
++(* [use] gets the comparison, whose sides are evaluated only once, from right to left as
++   usual. It goes inside, so that a test of the comparison is still compiled to a jump. *)
++let observe e use =
++  match e with
++  | Cop ((Ccmpi _ | Ccmpa _) as compare, [a; b], dbg) when is_worth_observing a b ->
++    let bind name e body =
++      match e with
++      | Cvar _ | Cconst_int _ | Cconst_natint _ -> body e
++      | _ ->
++        let v = V.create_local name in
++        Clet (VP.create v, e, body (Cvar v))
++    in
++    bind "right" b (fun b ->
++      bind "left" a (fun a ->
++        let is_on =
++          Cop (Ccmpi Cne,
++               [load Word_int (Cconst_symbol (compare_hook, dbg)) dbg;
++                Cconst_int (0, dbg)],
++               dbg)
++        in
++        let call =
++          Cop (Cextcall ("caml_afl_compare", typ_void, [], false), [a; b], dbg)
++        in
++        Csequence (Cifthenelse (is_on, dbg, call, dbg, Ctuple [], dbg),
++                   use (Cop (compare, [a; b], dbg)))))
++  | e -> use e
++
+ (* The branches of the source have a marker. Others, of [&&] or of tests that a match needs,
+    get the location of the code that they are in. *)
+ let rec branch place kind body =
+@@ -107,10 +155,10 @@
+       Csequence (counter, instrument place rest)
+     end
+   | Cifthenelse (cond, t_dbg, t, f_dbg, f, dbg) ->
+-    let cond = instrument place cond in
++    let cond = map_comparison place cond in
+     let t = branch place "test" t in
+     let f = branch place "test" f in
+-    Cifthenelse (cond, t_dbg, t, f_dbg, f, dbg)
++    observe cond (fun cond -> Cifthenelse (cond, t_dbg, t, f_dbg, f, dbg))
+   | Ctrywith (e, ex, handler, dbg) ->
+     let e = instrument place e in
+     Ctrywith (e, ex, branch place "test" handler, dbg)
+@@ -125,9 +173,14 @@
+     begin match marker e with
+     | Some ({ Coverage_marker.kind; generated }, dbg) ->
+       count { place with dbg; generated } (Coverage_marker.kind_name kind)
+-    | None -> map_shallow (instrument place) e
++    | None -> observe (map_shallow (instrument place) e) Fun.id
+     end
+ 
++(* For a condition: leaves observing the comparison itself to the caller. *)
++and map_comparison place = function
++  | Cop ((Ccmpi _ | Ccmpa _), _, _) as e -> map_shallow (instrument place) e
++  | e -> instrument place e
++
+ let instrument_function c ~symbol dbg =
+   branch { symbol; dbg; generated = false } "function" c
+ 
+diff -ruN a5/runtime/afl.c b5/runtime/afl.c
+--- a5/runtime/afl.c	2026-12-29 18:26:13.018821763 +0100
++++ b5/runtime/afl.c	2026-12-29 18:26:13.054131664 +0100
+@@ -26,6 +26,15 @@
+ static unsigned char unused_counter[1];
+ unsigned char * caml_afl_area_ptr = unused_counter;
+ 
++/* Code with counters calls caml_afl_compare with both sides of a comparison of integers,
++   unless this is NULL. The driver sets it. [place] tells comparisons apart. */
++void (*caml_afl_compare_hook)(void * place, intnat left, intnat right) = NULL;
++
++void caml_afl_compare(intnat left, intnat right)
++{
++  caml_afl_compare_hook(__builtin_return_address(0), left, right);
++}
++
+ /* Every module with counters calls this first. */
+ CAMLexport value caml_setup_afl(value unit)
+ {

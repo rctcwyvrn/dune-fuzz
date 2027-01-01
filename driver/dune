@@ -1,0 +1,17 @@
+(library
+ (name dune_fuzz_driver)
+ (public_name dune_fuzz_driver)
+ (foreign_stubs
+  (language c)
+  (names compare_stubs driver_stubs feedback_stubs state_stubs))
+ (c_library_flags
+  (:include link_flags.sexp))
+ (libraries base base_quickcheck ppx_inline_test.runtime-lib stdio))
+
+; AFL_DIR comes from nix/driver.nix.
+(rule
+ (action
+  (with-stdout-to
+   link_flags.sexp
+   (echo
+    "(-L%{env:AFL_DIR=AFL_DIR-is-not-set} -l:afl-compiler-rt.o -lm -lrt -lpthread)"))))

@@ -1,0 +1,6 @@
+(library
+ (name planted_compare)
+ (inline_tests)
+ (libraries core)
+ (preprocess
+  (pps ppx_jane)))

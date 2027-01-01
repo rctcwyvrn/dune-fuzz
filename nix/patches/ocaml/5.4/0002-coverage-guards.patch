@@ -1,0 +1,349 @@
+diff -ru a/asmcomp/afl_instrument.ml b/asmcomp/afl_instrument.ml
+--- a/asmcomp/afl_instrument.ml	2026-12-29 17:04:40.584769706 +0100
++++ b/asmcomp/afl_instrument.ml	2026-12-29 17:05:20.202795023 +0100
+@@ -20,45 +20,50 @@
+ module V = Backend_var
+ module VP = Backend_var.With_provenance
+ 
+-let afl_area_ptr dbg = Cconst_symbol ("caml_afl_area_ptr", dbg)
+-let afl_prev_loc dbg = Cconst_symbol ("caml_afl_prev_loc", dbg)
+-let afl_map_size = 1 lsl 16
++(* Every place that is counted has a guard, four bytes that hold its index in the coverage
++   map. The guards of a compilation unit are together, in a section that the linker joins
++   with those of the other units. AFL++'s runtime numbers them when the program starts, and
++   makes the map large enough. Until then all are 0, which is a counter that nobody reads. *)
++
++let guards_name = "afl_guards"
++let guard_count = ref 0
++
++let take_guard_count () =
++  let count = !guard_count in
++  guard_count := 0;
++  count
++
++let new_guard dbg =
++  let offset = 4 * !guard_count in
++  incr guard_count;
++  Cop (Cadda,
++       [Cconst_symbol (Compilenv.make_symbol (Some guards_name), dbg);
++        Cconst_int (offset, dbg)],
++       dbg)
++
++let load memory_chunk address dbg =
++  Cop (Cload {memory_chunk; mutability=Asttypes.Mutable; is_atomic=false},
++       [address], dbg)
+ 
+ let rec with_afl_logging b dbg =
+   if !Clflags.afl_inst_ratio < 100 &&
+     Random.int 100 >= !Clflags.afl_inst_ratio then instrument b else
++  let guard = new_guard dbg in
++  let counter = V.create_local "counter" in
++  (* shared_mem[guard]++ *)
+   let instrumentation =
+-    (* The instrumentation that afl-fuzz requires is:
+-
+-         cur_location = <COMPILE_TIME_RANDOM>;
+-         shared_mem[cur_location ^ prev_location]++;
+-         prev_location = cur_location >> 1;
+-
+-       See http://lcamtuf.coredump.cx/afl/technical_details.txt or
+-       docs/technical_details.txt in afl-fuzz source for for a full
+-       description of what's going on. *)
+-    let cur_location = Random.int afl_map_size in
+-    let cur_pos = V.create_local "pos" in
+-    let afl_area = V.create_local "shared_mem" in
+-    let op oper args = Cop (oper, args, dbg) in
+-    Clet(VP.create afl_area,
+-      op (Cload ({memory_chunk=Word_int;
+-                  mutability=Asttypes.Mutable;
+-                  is_atomic=false})) [afl_area_ptr dbg],
+-      Clet(VP.create cur_pos, op Cxor [op (Cload {memory_chunk=Word_int;
+-                                                  mutability=Asttypes.Mutable;
+-                                                  is_atomic=false})
+-        [afl_prev_loc dbg]; Cconst_int (cur_location, dbg)],
+-      Csequence(
+-        op (Cstore(Byte_unsigned, Assignment))
+-          [op Cadda [Cvar afl_area; Cvar cur_pos];
+-            op Cadda [op (Cload {memory_chunk=Byte_unsigned;
+-                                 mutability=Asttypes.Mutable;
+-                                 is_atomic=false})
+-                        [op Cadda [Cvar afl_area; Cvar cur_pos]];
+-                      Cconst_int (1, dbg)]],
+-        op (Cstore(Word_int, Assignment))
+-          [afl_prev_loc dbg; Cconst_int (cur_location lsr 1, dbg)]))) in
++    Clet (VP.create counter,
++      Cop (Cadda,
++           [load Word_int (Cconst_symbol ("caml_afl_area_ptr", dbg)) dbg;
++            load Thirtytwo_unsigned guard dbg],
++           dbg),
++      Cop (Cstore (Byte_unsigned, Assignment),
++           [Cvar counter;
++            Cop (Caddi,
++                 [load Byte_unsigned (Cvar counter) dbg; Cconst_int (1, dbg)],
++                 dbg)],
++           dbg))
++  in
+   Csequence(instrumentation, instrument b)
+ 
+ and instrument = function
+diff -ru a/asmcomp/afl_instrument.mli b/asmcomp/afl_instrument.mli
+--- a/asmcomp/afl_instrument.mli	2026-12-29 17:04:40.590769756 +0100
++++ b/asmcomp/afl_instrument.mli	2026-12-29 17:05:20.203266019 +0100
+@@ -14,6 +14,12 @@
+ 
+ (** Instrumentation for afl-fuzz. *)
+ 
++(** The guards of the compilation unit are at this symbol of it. *)
++val guards_name : string
++
++(** How many guards were handed out since the last call. *)
++val take_guard_count : unit -> int
++
+ val instrument_function : Cmm.expression -> Debuginfo.t -> Cmm.expression
+ val instrument_initialiser
+    : Cmm.expression
+diff -ru a/asmcomp/amd64/emit.mlp b/asmcomp/amd64/emit.mlp
+--- a/asmcomp/amd64/emit.mlp	2026-12-29 17:04:40.595769798 +0100
++++ b/asmcomp/amd64/emit.mlp	2026-12-29 17:05:20.204034626 +0100
+@@ -1042,6 +1042,16 @@
+ 
+   emit_imp_table();
+ 
++  begin match Afl_instrument.take_guard_count () with
++  | 0 -> ()
++  | count ->
++    (* The linker defines __start_ and __stop_ symbols for a section with such a name. *)
++    D.section ["caml_afl_guards"] (Some "aw") ["@progbits"];
++    D.align 4;
++    emit_global_label Afl_instrument.guards_name;
++    D.space (4 * count)
++  end;
++
+   D.data ();
+   D.qword (const 0);  (* PR#6329 *)
+   emit_global_label "data_end";
+diff -ru a/.depend b/.depend
+--- a/.depend	2026-12-29 17:04:40.608769907 +0100
++++ b/.depend	2026-12-29 17:05:20.206841870 +0100
+@@ -2651,6 +2651,7 @@
+     asmcomp/mach.cmi \
+     parsing/asttypes.cmi
+ asmcomp/afl_instrument.cmo : \
++    middle_end/compilenv.cmi \
+     lambda/lambda.cmi \
+     asmcomp/cmm.cmi \
+     utils/clflags.cmi \
+@@ -2658,6 +2659,7 @@
+     parsing/asttypes.cmi \
+     asmcomp/afl_instrument.cmi
+ asmcomp/afl_instrument.cmx : \
++    middle_end/compilenv.cmx \
+     lambda/lambda.cmx \
+     asmcomp/cmm.cmx \
+     utils/clflags.cmx \
+@@ -3611,6 +3613,7 @@
+     asmcomp/x86_ast.cmi \
+     lambda/lambda.cmi
+ asmcomp/emit.cmo : \
++    asmcomp/afl_instrument.cmi \
+     asmcomp/x86_proc.cmi \
+     asmcomp/x86_masm.cmi \
+     asmcomp/x86_gas.cmi \
+@@ -3634,6 +3637,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/afl_instrument.cmx \
+     asmcomp/x86_proc.cmx \
+     asmcomp/x86_masm.cmx \
+     asmcomp/x86_gas.cmx \
+diff -ru a/runtime/afl.c b/runtime/afl.c
+--- a/runtime/afl.c	2026-12-29 17:04:40.601769848 +0100
++++ b/runtime/afl.c	2026-12-29 17:05:20.208159230 +0100
+@@ -16,171 +16,30 @@
+ 
+ #define CAML_INTERNALS
+ 
+-#include <string.h>
+-#include "caml/config.h"
+-#include "caml/memory.h"
++#include <stdlib.h>
++#include "caml/misc.h"
+ #include "caml/mlvalues.h"
+ 
+-/* Values used by the instrumentation logic (see cmmgen.ml) */
+-
+-#define INITIAL_AFL_AREA_SIZE (1 << 16)
+-unsigned char * caml_afl_area_ptr = NULL;
+-uintnat caml_afl_prev_loc;
+-
+-#if !defined(HAS_SYS_SHM_H) || !defined(HAS_SHMAT)
++/* The coverage map. Code with counters does map[guard]++, see asmcomp/afl_instrument.ml.
++   All guards are 0 until dune-fuzz's driver has AFL++'s runtime number them; it then also
++   replaces this map. Programs without the driver only ever use this one counter. */
++static unsigned char unused_counter[1];
++unsigned char * caml_afl_area_ptr = unused_counter;
+ 
++/* Every module with counters calls this first. */
+ CAMLexport value caml_setup_afl(value unit)
+ {
+-  /* AFL is not supported, but we still need to allocate space for the bitmap
+-       (the instrumented OCaml code will write into it). */
+-  if (caml_afl_area_ptr == NULL) {
+-    caml_afl_area_ptr = caml_stat_alloc(INITIAL_AFL_AREA_SIZE);
+-    memset(caml_afl_area_ptr, 0, INITIAL_AFL_AREA_SIZE);
+-  }
+-  return Val_unit;
+-}
+-
+-CAMLprim value caml_reset_afl_instrumentation(value full)
+-{
++  static int checked = 0;
++  if (checked) return Val_unit;
++  checked = 1;
++  /* The driver hides this variable until all modules are initialised. */
++  if (getenv("__AFL_SHM_ID") != NULL)
++    caml_fatal_error("afl-fuzz: this program was not linked with dune_fuzz_driver");
+   return Val_unit;
+ }
+ 
+-#else
+-
+-#include <unistd.h>
+-#include <sys/types.h>
+-#include <signal.h>
+-#include <sys/shm.h>
+-#include <sys/wait.h>
+-#include <stdio.h>
+-#include <string.h>
+-
+-#include "caml/domain.h"
+-#include "caml/misc.h"
+-#include "caml/osdeps.h"
+-
+-static int afl_initialised = 0;
+-
+-/* afl uses abnormal termination (SIGABRT) to check whether
+-   to count a testcase as "crashing" */
+-extern int caml_abort_on_uncaught_exn;
+-
+-/* File descriptors used to synchronise with afl-fuzz */
+-#define FORKSRV_FD_READ 198
+-#define FORKSRV_FD_WRITE 199
+-
+-static void afl_write(uint32_t msg)
+-{
+-  if (write(FORKSRV_FD_WRITE, &msg, 4) != 4)
+-    caml_fatal_error("writing to afl-fuzz");
+-}
+-
+-static uint32_t afl_read(void)
+-{
+-  uint32_t msg;
+-  if (read(FORKSRV_FD_READ, &msg, 4) != 4)
+-    caml_fatal_error("reading from afl-fuzz");
+-  return msg;
+-}
+-
+-CAMLexport value caml_setup_afl(value unit)
+-{
+-  const char* shm_id_str;
+-  char* shm_id_end;
+-  long int shm_id;
+-  uint32_t startup_msg = 0;
+-
+-  if (afl_initialised) return Val_unit;
+-  afl_initialised = 1;
+-
+-  shm_id_str = caml_secure_getenv("__AFL_SHM_ID");
+-  if (shm_id_str == NULL) {
+-    /* Not running under afl-fuzz.  Allocate space for the bitmap
+-       (the instrumented OCaml code will write into it),
+-       and continue as normal. */
+-    caml_afl_area_ptr = caml_stat_alloc(INITIAL_AFL_AREA_SIZE);
+-    memset(caml_afl_area_ptr, 0, INITIAL_AFL_AREA_SIZE);
+-    return Val_unit;
+-  }
+-
+-  /* if afl-fuzz is attached, we want it to know about uncaught exceptions */
+-  caml_abort_on_uncaught_exn = 1;
+-
+-  shm_id = strtol(shm_id_str, &shm_id_end, 10);
+-  if (!(*shm_id_str != '\0' && *shm_id_end == '\0'))
+-    caml_fatal_error("afl-fuzz: bad shm id");
+-
+-  caml_afl_area_ptr = shmat((int)shm_id, NULL, 0);
+-  if (caml_afl_area_ptr == (void*)-1)
+-    caml_fatal_error("afl-fuzz: could not attach shm area");
+-
+-  /* poke the bitmap so that afl-fuzz knows we exist, even if the
+-     application has sparse instrumentation */
+-  caml_afl_area_ptr[0] = 1;
+-
+-  /* synchronise with afl-fuzz */
+-  if (write(FORKSRV_FD_WRITE, &startup_msg, 4) != 4) {
+-    /* initial write failed, so assume we're not meant to fork.
+-       afl-tmin uses this mode. */
+-    return Val_unit;
+-  }
+-  afl_read();
+-
+-  /* ensure that another module has not already spawned a domain */
+-  if (caml_domain_is_multicore())
+-    caml_fatal_error("afl-fuzz: cannot fork with multiple domains running");
+-
+-  while (1) {
+-    int child_pid = fork();
+-    if (child_pid < 0) caml_fatal_error("afl-fuzz: could not fork");
+-    else if (child_pid == 0) {
+-      caml_atfork_hook();
+-      /* Run the program */
+-      close(FORKSRV_FD_READ);
+-      close(FORKSRV_FD_WRITE);
+-      return Val_unit;
+-    }
+-
+-    /* As long as the child keeps raising SIGSTOP, we reuse the same process */
+-    while (1) {
+-      int status;
+-      uint32_t was_killed;
+-
+-      afl_write((uint32_t)child_pid);
+-
+-      /* WUNTRACED means wait until termination or SIGSTOP */
+-      if (waitpid(child_pid, &status, WUNTRACED) < 0)
+-        caml_fatal_error("afl-fuzz: waitpid failed");
+-
+-      afl_write((uint32_t)status);
+-
+-      was_killed = afl_read();
+-      if (WIFSTOPPED(status)) {
+-        /* child stopped, waiting for another test case */
+-        if (was_killed) {
+-          /* we saw the child stop, but since then afl-fuzz killed it.
+-             we should wait for it before forking another child */
+-          if (waitpid(child_pid, &status, 0) < 0)
+-            caml_fatal_error("afl-fuzz: waitpid failed");
+-          break;
+-        } else {
+-          kill(child_pid, SIGCONT);
+-        }
+-      } else {
+-        /* child died */
+-        break;
+-      }
+-    }
+-  }
+-}
+-
++/* For libraries that expect the stock runtime. AFL++'s runtime clears the map. */
+ CAMLprim value caml_reset_afl_instrumentation(value full)
+ {
+-  if (full == Val_true && caml_afl_area_ptr != NULL) {
+-    memset(caml_afl_area_ptr, 0, INITIAL_AFL_AREA_SIZE);
+-  }
+-  caml_afl_prev_loc = 0;
+   return Val_unit;
+ }
+-
+-#endif /* HAS_SYS_SHM_H */

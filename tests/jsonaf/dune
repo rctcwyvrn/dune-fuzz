@@ -1,0 +1,6 @@
+(library
+ (name json_text)
+ (inline_tests)
+ (libraries angstrom core jsonaf)
+ (preprocess
+  (pps ppx_jane)))

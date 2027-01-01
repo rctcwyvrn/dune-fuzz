@@ -1,0 +1,808 @@
+diff -ruN b/asmcomp/afl_instrument.ml c/asmcomp/afl_instrument.ml
+--- b/asmcomp/afl_instrument.ml	2026-12-29 17:05:20.202795023 +0100
++++ c/asmcomp/afl_instrument.ml	2026-12-29 17:27:50.512595418 +0100
+@@ -14,7 +14,6 @@
+ 
+ (* Insert instrumentation for afl-fuzz *)
+ 
+-open Lambda
+ open Cmm
+ 
+ module V = Backend_var
+@@ -33,7 +32,12 @@
+   guard_count := 0;
+   count
+ 
+-let new_guard dbg =
++(* Where in the source the code being instrumented is, as far as known. *)
++type place = { symbol : string; dbg : Debuginfo.t; generated : bool }
++
++let new_guard place kind =
++  let { symbol; dbg; generated } = place in
++  Fuzz_metadata.add_guard ~symbol ~kind ~generated dbg;
+   let offset = 4 * !guard_count in
+   incr guard_count;
+   Cop (Cadda,
+@@ -45,75 +49,95 @@
+   Cop (Cload {memory_chunk; mutability=Asttypes.Mutable; is_atomic=false},
+        [address], dbg)
+ 
+-let rec with_afl_logging b dbg =
++let count place kind =
+   if !Clflags.afl_inst_ratio < 100 &&
+-    Random.int 100 >= !Clflags.afl_inst_ratio then instrument b else
+-  let guard = new_guard dbg in
++    Random.int 100 >= !Clflags.afl_inst_ratio then Ctuple [] else
++  let guard = new_guard place kind in
++  let dbg = place.dbg in
+   let counter = V.create_local "counter" in
+   (* shared_mem[guard]++ *)
+-  let instrumentation =
+-    Clet (VP.create counter,
+-      Cop (Cadda,
+-           [load Word_int (Cconst_symbol ("caml_afl_area_ptr", dbg)) dbg;
+-            load Thirtytwo_unsigned guard dbg],
+-           dbg),
+-      Cop (Cstore (Byte_unsigned, Assignment),
+-           [Cvar counter;
+-            Cop (Caddi,
+-                 [load Byte_unsigned (Cvar counter) dbg; Cconst_int (1, dbg)],
+-                 dbg)],
+-           dbg))
+-  in
+-  Csequence(instrumentation, instrument b)
+-
+-and instrument = function
+-  (* these cases add logging, as they may be targets of conditional branches *)
++  Clet (VP.create counter,
++    Cop (Cadda,
++         [load Word_int (Cconst_symbol ("caml_afl_area_ptr", dbg)) dbg;
++          load Thirtytwo_unsigned guard dbg],
++         dbg),
++    Cop (Cstore (Byte_unsigned, Assignment),
++         [Cvar counter;
++          Cop (Caddi,
++               [load Byte_unsigned (Cvar counter) dbg; Cconst_int (1, dbg)],
++               dbg)],
++         dbg))
++
++let marker = function
++  | Cop (Cextcall (name, _, _, _), [], dbg) ->
++    Option.map (fun marker -> marker, dbg) (Coverage_marker.of_name name)
++  | _ -> None
++
++(* Whether it reaches a marker before anything else can happen, except for reading the
++   variables of a pattern. *)
++let rec starts_with_marker = function
++  | Csequence (first, _) -> starts_with_marker first
++  | Clet (_, e, body) -> is_simple e && starts_with_marker body
++  | Cphantom_let (_, _, body) -> starts_with_marker body
++  | e -> Option.is_some (marker e)
++
++and is_simple = function
++  | Cvar _ | Cvar_mut _ | Cconst_int _ | Cconst_natint _ | Cconst_float _
++  | Cconst_symbol _ -> true
++  | Cop ((Cload _ | Cadda | Caddi | Csubi | Casr | Clsl | Clsr), args, _) ->
++    List.for_all is_simple args
++  | _ -> false
++
++(* The branches of the source have a marker. Others, of [&&] or of tests that a match needs,
++   get the location of the code that they are in. *)
++let rec branch place kind body =
++  if starts_with_marker body then instrument place body
++  else Csequence (count place kind, instrument place body)
++
++and instrument place e =
++  match e with
++  | Csequence (first, rest) ->
++    begin match marker first with
++    | None ->
++      let first = instrument place first in
++      Csequence (first, instrument place rest)
++    | Some ({ Coverage_marker.kind; generated }, dbg) ->
++      let place = { place with dbg; generated } in
++      let counter = count place (Coverage_marker.kind_name kind) in
++      Csequence (counter, instrument place rest)
++    end
+   | Cifthenelse (cond, t_dbg, t, f_dbg, f, dbg) ->
+-     Cifthenelse (instrument cond, t_dbg, with_afl_logging t t_dbg,
+-       f_dbg, with_afl_logging f f_dbg, dbg)
++    let cond = instrument place cond in
++    let t = branch place "test" t in
++    let f = branch place "test" f in
++    Cifthenelse (cond, t_dbg, t, f_dbg, f, dbg)
+   | Ctrywith (e, ex, handler, dbg) ->
+-     Ctrywith (instrument e, ex, with_afl_logging handler dbg, dbg)
++    let e = instrument place e in
++    Ctrywith (e, ex, branch place "test" handler, dbg)
+   | Cswitch (e, cases, handlers, dbg) ->
+-     let handlers =
+-       Array.map (fun (handler, handler_dbg) ->
+-           let handler = with_afl_logging handler handler_dbg in
+-           handler, handler_dbg)
+-         handlers
+-     in
+-     Cswitch (instrument e, cases, handlers, dbg)
+-
+-  (* these cases add no logging, but instrument subexpressions *)
+-  | Clet (v, e, body) -> Clet (v, instrument e, instrument body)
+-  | Clet_mut (v, k, e, body) ->
+-    Clet_mut (v, k, instrument e, instrument body)
+-  | Cphantom_let (v, defining_expr, body) ->
+-    Cphantom_let (v, defining_expr, instrument body)
+-  | Cassign (v, e) -> Cassign (v, instrument e)
+-  | Ctuple es -> Ctuple (List.map instrument es)
+-  | Cop (op, es, dbg) -> Cop (op, List.map instrument es, dbg)
+-  | Csequence (e1, e2) -> Csequence (instrument e1, instrument e2)
+-  | Ccatch (isrec, cases, body) ->
+-     let cases =
+-       List.map (fun (nfail, ids, e, dbg) -> nfail, ids, instrument e, dbg)
+-         cases
+-     in
+-     Ccatch (isrec, cases, instrument body)
+-  | Cexit (ex, args) -> Cexit (ex, List.map instrument args)
+-
+-  (* these are base cases and have no logging *)
+-  | Cconst_int _ | Cconst_natint _ | Cconst_float _
+-  | Cconst_symbol _ | Creturn_addr
+-  | Cvar _ | Cvar_mut _ as c -> c
++    let e = instrument place e in
++    let handlers =
++      Array.map (fun (handler, dbg) -> branch place "test" handler, dbg)
++        handlers
++    in
++    Cswitch (e, cases, handlers, dbg)
++  | e ->
++    begin match marker e with
++    | Some ({ Coverage_marker.kind; generated }, dbg) ->
++      count { place with dbg; generated } (Coverage_marker.kind_name kind)
++    | None -> map_shallow (instrument place) e
++    end
+ 
+-let instrument_function c dbg =
+-  with_afl_logging c dbg
++let instrument_function c ~symbol dbg =
++  branch { symbol; dbg; generated = false } "function" c
+ 
+ let instrument_initialiser c dbg =
+-  (* Each instrumented module calls caml_setup_afl at
+-     initialisation, which is a no-op on the second and subsequent
+-     calls *)
++  (* Each instrumented module calls caml_setup_afl at initialisation, which does nothing on
++     the second and subsequent calls. *)
++  let dbg = dbg () in
++  let symbol = Compilenv.make_symbol (Some "entry") in
+   Csequence
+    (Cop (Cextcall ("caml_setup_afl", typ_int, [], false),
+-         [Cconst_int (0, dbg ())],
+-         dbg ()),
+-    with_afl_logging c (dbg ()))
++         [Cconst_int (0, dbg)],
++         dbg),
++    branch { symbol; dbg; generated = false } "module" c)
+diff -ruN b/asmcomp/afl_instrument.mli c/asmcomp/afl_instrument.mli
+--- b/asmcomp/afl_instrument.mli	2026-12-29 17:05:20.203266019 +0100
++++ c/asmcomp/afl_instrument.mli	2026-12-29 17:27:50.512794569 +0100
+@@ -20,7 +20,8 @@
+ (** How many guards were handed out since the last call. *)
+ val take_guard_count : unit -> int
+ 
+-val instrument_function : Cmm.expression -> Debuginfo.t -> Cmm.expression
++val instrument_function :
++  Cmm.expression -> symbol:string -> Debuginfo.t -> Cmm.expression
+ val instrument_initialiser
+    : Cmm.expression
+   -> (unit -> Debuginfo.t)
+diff -ruN b/asmcomp/amd64/emit.mlp c/asmcomp/amd64/emit.mlp
+--- b/asmcomp/amd64/emit.mlp	2026-12-29 17:05:20.204034626 +0100
++++ c/asmcomp/amd64/emit.mlp	2026-12-29 17:27:50.513143731 +0100
+@@ -1051,6 +1051,14 @@
+     emit_global_label Afl_instrument.guards_name;
+     D.space (4 * count)
+   end;
++  let metadata section records =
++    if records <> "" then begin
++      D.section [section] (Some "") ["@progbits"];
++      D.bytes records
++    end
++  in
++  metadata Fuzz_metadata.guards_section (Fuzz_metadata.take_guards ());
++  metadata Fuzz_metadata.functions_section (Fuzz_metadata.take_functions ());
+ 
+   D.data ();
+   D.qword (const 0);  (* PR#6329 *)
+diff -ruN b/asmcomp/cmmgen.ml c/asmcomp/cmmgen.ml
+--- b/asmcomp/cmmgen.ml	2026-12-29 17:27:50.360810874 +0100
++++ c/asmcomp/cmmgen.ml	2026-12-29 17:27:50.511783915 +0100
+@@ -479,6 +479,11 @@
+           assert false
+       | (Pmakeblock(tag, _mut, _kind), args) ->
+           make_alloc dbg tag (List.map (transl env) args)
++      | (Pccall prim, [])
++        when Coverage_marker.is_marker prim.prim_name
++             && not !Clflags.afl_instrument ->
++          (* From a function of another unit that was inlined. *)
++          return_unit dbg (Ctuple [])
+       | (Pccall prim, args) ->
+           transl_ccall env prim args dbg
+       | (Pduparray (kind, _), [Uprim (Pmakearray (kind', _), args, _dbg)]) ->
+@@ -1448,7 +1453,8 @@
+   let cmm_body =
+     let env = create_env ~environment_param:f.env in
+     if !Clflags.afl_instrument then
+-      Afl_instrument.instrument_function (transl env body) f.dbg
++      Afl_instrument.instrument_function (transl env body)
++        ~symbol:f.label f.dbg
+     else
+       transl env body in
+   let cmm_body =
+@@ -1581,4 +1587,6 @@
+   let c3 = transl_all_functions c2 in
+   Cmmgen_state.set_structured_constants [];
+   let c4 = emit_preallocated_blocks preallocated_blocks c3 in
+-  emit_cmm_data_items_for_constants c4
++  let phrases = emit_cmm_data_items_for_constants c4 in
++  if !Clflags.fuzz_metadata then Fuzz_metadata.add_functions phrases;
++  phrases
+diff -ruN b/asmcomp/fuzz_metadata.ml c/asmcomp/fuzz_metadata.ml
+--- b/asmcomp/fuzz_metadata.ml	1970-01-01 01:00:00.000000000 +0100
++++ c/asmcomp/fuzz_metadata.ml	2026-12-29 17:27:50.507360856 +0100
+@@ -0,0 +1,94 @@
++open Cmm
++
++let guards_section = ".caml_fuzz.guards"
++let functions_section = ".caml_fuzz.functions"
++let guards = Buffer.create 1024
++let functions = Buffer.create 1024
++
++let take buffer =
++  let contents = Buffer.contents buffer in
++  Buffer.clear buffer;
++  contents
++
++let take_guards () = take guards
++let take_functions () = take functions
++
++let record buffer fields =
++  Buffer.add_string buffer (String.concat "\t" fields);
++  Buffer.add_char buffer '\n'
++
++(* The last item is the code itself, those before are the calls that were inlined. *)
++let position (dbg : Debuginfo.t) =
++  match List.rev dbg with
++  | [] -> !Location.input_name, 0, 0
++  | { Debuginfo.dinfo_file; dinfo_line; dinfo_char_start; _ } :: _ ->
++    dinfo_file, dinfo_line, dinfo_char_start
++
++let add_guard ~symbol ~kind ~generated dbg =
++  let file, line, column = position dbg in
++  record guards
++    [ file; string_of_int line; string_of_int column; kind;
++      (if generated then "generated" else "source"); symbol ]
++
++(* What the counters need, which says nothing about the program. *)
++let is_ours symbol =
++  String.starts_with ~prefix:"caml_afl_" symbol
++  || String.ends_with ~suffix:".afl_guards" symbol
++
++let mentions iter =
++  let seen = Hashtbl.create 16 in
++  let found = ref [] in
++  let add symbol offset =
++    if not (is_ours symbol) then begin
++      let mention =
++        match offset with
++        | None -> symbol
++        | Some offset -> Printf.sprintf "%s+%d" symbol offset
++      in
++      if not (Hashtbl.mem seen mention) then begin
++        Hashtbl.add seen mention ();
++        found := mention :: !found
++      end
++    end
++  in
++  iter add;
++  String.concat " " (List.rev !found)
++
++let rec expression add = function
++  | Cconst_symbol (symbol, _) -> add symbol None
++  | Cop (Cadda, [Cconst_symbol (symbol, _); Cconst_int (offset, _)], _) ->
++    add symbol (Some offset)
++  | Cop (Cload _, [Cconst_symbol (symbol, _)], _) -> add symbol (Some 0)
++  | e ->
++    (* [map_shallow] leaves out what a switch is on. *)
++    (match e with Cswitch (on, _, _, _) -> expression add on | _ -> ());
++    ignore (map_shallow (fun e -> expression add e; e) e)
++
++(* One list of items can define several symbols. *)
++let rec data = function
++  | [] -> ()
++  | Cdefine_symbol symbol :: items ->
++    let rec split own = function
++      | (Cdefine_symbol _ :: _ | []) as rest -> List.rev own, rest
++      | item :: rest -> split (item :: own) rest
++    in
++    let own, rest = split [] items in
++    let addresses add =
++      List.iter
++        (function Csymbol_address symbol -> add symbol None | _ -> ())
++        own
++    in
++    record functions [ "data"; symbol; mentions addresses ];
++    data rest
++  | _ :: items -> data items
++
++let add_functions phrases =
++  List.iter
++    (function
++      | Cdata items -> data items
++      | Cfunction { fun_name; fun_body; fun_dbg; _ } ->
++        let file, line, _ = position fun_dbg in
++        record functions
++          [ "function"; fun_name; file; string_of_int line;
++            mentions (fun add -> expression add fun_body) ])
++    phrases
+diff -ruN b/asmcomp/fuzz_metadata.mli c/asmcomp/fuzz_metadata.mli
+--- b/asmcomp/fuzz_metadata.mli	1970-01-01 01:00:00.000000000 +0100
++++ c/asmcomp/fuzz_metadata.mli	2026-12-29 17:27:50.507398557 +0100
+@@ -0,0 +1,24 @@
++(** What the scripts that report on fuzzing need to know about a compilation unit. [Emit] puts
++    it into sections that are not loaded. A record is a line, its fields separated by tabs. *)
++
++(** One for each guard, in their order:
++    file, line, column from 0, kind, "source" or "generated", symbol of the function. *)
++val guards_section : string
++
++val add_guard :
++  symbol:string -> kind:string -> generated:bool -> Debuginfo.t -> unit
++
++(** Two kinds:
++    - "function", symbol, file, line, mentions
++    - "data", symbol, mentions
++
++    Mentions are the symbols that it refers to, separated by spaces. "symbol+8" is only what
++    is at that offset, "symbol" may be all of it. *)
++val functions_section : string
++
++val add_functions : Cmm.phrase list -> unit
++
++(** The records since the last call. *)
++val take_guards : unit -> string
++
++val take_functions : unit -> string
+diff -ruN b/.depend c/.depend
+--- b/.depend	2026-12-29 17:05:20.206841870 +0100
++++ c/.depend	2026-12-29 17:27:50.521840859 +0100
+@@ -2651,6 +2651,8 @@
+     asmcomp/mach.cmi \
+     parsing/asttypes.cmi
+ asmcomp/afl_instrument.cmo : \
++    lambda/coverage_marker.cmi \
++    asmcomp/fuzz_metadata.cmi \
+     middle_end/compilenv.cmi \
+     lambda/lambda.cmi \
+     asmcomp/cmm.cmi \
+@@ -2659,6 +2661,8 @@
+     parsing/asttypes.cmi \
+     asmcomp/afl_instrument.cmi
+ asmcomp/afl_instrument.cmx : \
++    lambda/coverage_marker.cmx \
++    asmcomp/fuzz_metadata.cmx \
+     middle_end/compilenv.cmx \
+     lambda/lambda.cmx \
+     asmcomp/cmm.cmx \
+@@ -3015,6 +3019,8 @@
+ asmcomp/cmm_invariants.cmi : \
+     asmcomp/cmm.cmi
+ asmcomp/cmmgen.cmo : \
++    lambda/coverage_marker.cmi \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/thread_sanitizer.cmi \
+     middle_end/printclambda_primitives.cmi \
+     typing/primitive.cmi \
+@@ -3034,6 +3040,8 @@
+     asmcomp/afl_instrument.cmi \
+     asmcomp/cmmgen.cmi
+ asmcomp/cmmgen.cmx : \
++    lambda/coverage_marker.cmx \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/thread_sanitizer.cmx \
+     middle_end/printclambda_primitives.cmx \
+     typing/primitive.cmx \
+@@ -3613,6 +3621,7 @@
+     asmcomp/x86_ast.cmi \
+     lambda/lambda.cmi
+ asmcomp/emit.cmo : \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/afl_instrument.cmi \
+     asmcomp/x86_proc.cmi \
+     asmcomp/x86_masm.cmi \
+@@ -3637,6 +3646,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/afl_instrument.cmx \
+     asmcomp/x86_proc.cmx \
+     asmcomp/x86_masm.cmx \
+@@ -3753,6 +3763,7 @@
+ asmcomp/arch.cmi : \
+     lambda/debuginfo.cmi
+ asmcomp/emit.cmo : \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/reg.cmi \
+     asmcomp/proc.cmi \
+     utils/misc.cmi \
+@@ -3770,6 +3781,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/reg.cmx \
+     asmcomp/proc.cmx \
+     utils/misc.cmx \
+@@ -3865,6 +3877,7 @@
+ asmcomp/arch.cmi : \
+     lambda/debuginfo.cmi
+ asmcomp/emit.cmo : \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/reg.cmi \
+     asmcomp/proc.cmi \
+     utils/misc.cmi \
+@@ -3882,6 +3895,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/reg.cmx \
+     asmcomp/proc.cmx \
+     utils/misc.cmx \
+@@ -3974,6 +3988,7 @@
+     asmcomp/arch.cmi
+ asmcomp/arch.cmi :
+ asmcomp/emit.cmo : \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/reg.cmi \
+     asmcomp/proc.cmi \
+     utils/misc.cmi \
+@@ -3990,6 +4005,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/reg.cmx \
+     asmcomp/proc.cmx \
+     utils/misc.cmx \
+@@ -4077,6 +4093,7 @@
+     asmcomp/arch.cmi
+ asmcomp/arch.cmi :
+ asmcomp/emit.cmo : \
++    asmcomp/fuzz_metadata.cmi \
+     asmcomp/reg.cmi \
+     asmcomp/proc.cmi \
+     utils/misc.cmi \
+@@ -4093,6 +4110,7 @@
+     asmcomp/arch.cmi \
+     asmcomp/emit.cmi
+ asmcomp/emit.cmx : \
++    asmcomp/fuzz_metadata.cmx \
+     asmcomp/reg.cmx \
+     asmcomp/proc.cmx \
+     utils/misc.cmx \
+@@ -4691,6 +4709,7 @@
+     lambda/debuginfo.cmi \
+     parsing/asttypes.cmi
+ lambda/translcore.cmo : \
++    lambda/coverage_marker.cmi \
+     lambda/value_rec_compiler.cmi \
+     typing/types.cmi \
+     typing/typeopt.cmi \
+@@ -4719,6 +4738,7 @@
+     parsing/asttypes.cmi \
+     lambda/translcore.cmi
+ lambda/translcore.cmx : \
++    lambda/coverage_marker.cmx \
+     lambda/value_rec_compiler.cmx \
+     typing/types.cmx \
+     typing/typeopt.cmx \
+@@ -5012,6 +5032,7 @@
+     asmcomp/linear.cmi \
+     asmcomp/cmm.cmi
+ middle_end/closure/closure.cmo : \
++    lambda/coverage_marker.cmi \
+     utils/warnings.cmi \
+     lambda/switch.cmi \
+     lambda/simplif.cmi \
+@@ -5035,6 +5056,7 @@
+     parsing/asttypes.cmi \
+     middle_end/closure/closure.cmi
+ middle_end/closure/closure.cmx : \
++    lambda/coverage_marker.cmx \
+     utils/warnings.cmx \
+     lambda/switch.cmx \
+     lambda/simplif.cmx \
+@@ -10695,3 +10717,36 @@
+     otherlibs/dynlink/dynlink_common.cmx \
+     otherlibs/dynlink/dynlink_cmxs_format.cmi \
+     otherlibs/dynlink/native/dynlink.cmi
++lambda/coverage_marker.cmo : \
++    typing/primitive.cmi \
++    utils/misc.cmi \
++    parsing/location.cmi \
++    lambda/lambda.cmi \
++    lambda/debuginfo.cmi \
++    utils/clflags.cmi \
++    lambda/coverage_marker.cmi
++lambda/coverage_marker.cmx : \
++    typing/primitive.cmx \
++    utils/misc.cmx \
++    parsing/location.cmx \
++    lambda/lambda.cmx \
++    lambda/debuginfo.cmx \
++    utils/clflags.cmx \
++    lambda/coverage_marker.cmi
++lambda/coverage_marker.cmi : \
++    parsing/location.cmi \
++    lambda/lambda.cmi \
++    lambda/debuginfo.cmi
++asmcomp/fuzz_metadata.cmo : \
++    parsing/location.cmi \
++    lambda/debuginfo.cmi \
++    asmcomp/cmm.cmi \
++    asmcomp/fuzz_metadata.cmi
++asmcomp/fuzz_metadata.cmx : \
++    parsing/location.cmx \
++    lambda/debuginfo.cmx \
++    asmcomp/cmm.cmx \
++    asmcomp/fuzz_metadata.cmi
++asmcomp/fuzz_metadata.cmi : \
++    lambda/debuginfo.cmi \
++    asmcomp/cmm.cmi
+diff -ruN b/driver/compenv.ml c/driver/compenv.ml
+--- b/driver/compenv.ml	2026-12-29 17:27:50.385810608 +0100
++++ c/driver/compenv.ml	2026-12-29 17:27:50.514430570 +0100
+@@ -229,6 +229,7 @@
+   | "g" -> set "g" [ Clflags.debug ] v
+   | "bin-annot" -> set "bin-annot" [ Clflags.binary_annotations ] v
+   | "afl-instrument" -> set "afl-instrument" [ Clflags.afl_instrument ] v
++  | "fuzz-metadata" -> set "fuzz-metadata" [ Clflags.fuzz_metadata ] v
+   | "afl-inst-ratio" ->
+       int_setter ppf "afl-inst-ratio" afl_inst_ratio v
+   | "annot" -> set "annot" [ Clflags.annotations ] v
+diff -ruN b/lambda/coverage_marker.ml c/lambda/coverage_marker.ml
+--- b/lambda/coverage_marker.ml	1970-01-01 01:00:00.000000000 +0100
++++ c/lambda/coverage_marker.ml	2026-12-29 17:27:50.507205757 +0100
+@@ -0,0 +1,56 @@
++(* A marker is a call without arguments to a C function that does not exist. Its name has all
++   but the location, which is that of the call. *)
++
++type kind = Function | Then | Else | Case | Loop
++
++type t = { kind : kind; generated : bool }
++
++let prefix = "caml_coverage:"
++
++let kind_name = function
++  | Function -> "function"
++  | Then -> "then"
++  | Else -> "else"
++  | Case -> "case"
++  | Loop -> "loop"
++
++let kind_of_name = function
++  | "function" -> Function
++  | "then" -> Then
++  | "else" -> Else
++  | "case" -> Case
++  | "loop" -> Loop
++  | name -> Misc.fatal_errorf "Coverage_marker: %s" name
++
++let enabled () = !Clflags.afl_instrument && !Clflags.native_code
++
++(* Match cases that do the same are merged without looking at locations, so that all but one
++   would never seem to run. The number keeps them apart. *)
++let count = ref 0
++
++let add ~scopes ?origin kind (loc : Location.t) (lam : Lambda.lambda) =
++  let code = Option.value origin ~default:loc in
++  match lam with
++  | Lstaticraise _ -> lam (* what it jumps to has a marker *)
++  | _ when not (enabled ()) -> lam
++  | _ ->
++    incr count;
++    let origin = if code.Location.loc_ghost then "generated" else "source" in
++    let name =
++      Printf.sprintf "%s%s:%s:%d" prefix (kind_name kind) origin !count
++    in
++    let primitive = Primitive.simple ~name ~arity:0 ~alloc:false in
++    Lambda.Lsequence
++      (Lprim (Pccall primitive, [],
++              Debuginfo.Scoped_location.of_location ~scopes loc),
++       lam)
++
++let is_marker name = String.starts_with ~prefix name
++
++let of_name name =
++  if not (is_marker name) then None
++  else
++    match String.split_on_char ':' name with
++    | [_; kind; origin; _] ->
++      Some { kind = kind_of_name kind; generated = origin = "generated" }
++    | _ -> Misc.fatal_errorf "Coverage_marker: %s" name
+diff -ruN b/lambda/coverage_marker.mli c/lambda/coverage_marker.mli
+--- b/lambda/coverage_marker.mli	1970-01-01 01:00:00.000000000 +0100
++++ c/lambda/coverage_marker.mli	2026-12-29 17:27:50.507311174 +0100
+@@ -0,0 +1,23 @@
++(** Marks where the branches of the source begin. Later passes forget their locations, so this
++    is done while the typed program is translated. {!Afl_instrument} turns markers into
++    counters, and [Cmmgen] drops those that were inlined into a unit without counters. *)
++
++type kind = Function | Then | Else | Case | Loop
++
++type t =
++  { kind : kind
++  ; generated : bool  (** By a ppx, which marks its code as not from the source. *)
++  }
++
++val kind_name : kind -> string
++
++(** Puts a marker in front, if this unit gets counters. [origin] is the location that says
++    whether a ppx made the code. *)
++val add :
++  scopes:Debuginfo.Scoped_location.scopes -> ?origin:Location.t -> kind -> Location.t ->
++  Lambda.lambda -> Lambda.lambda
++
++(** Whether the C function with this name is a marker. *)
++val is_marker : string -> bool
++
++val of_name : string -> t option
+diff -ruN b/lambda/translcore.ml c/lambda/translcore.ml
+--- b/lambda/translcore.ml	2026-12-29 17:27:50.346811023 +0100
++++ c/lambda/translcore.ml	2026-12-29 17:27:50.509484657 +0100
+@@ -87,6 +87,11 @@
+ let event_before ~scopes exp lam =
+   Translprim.event_before (of_location ~scopes exp.exp_loc) exp lam
+ 
++(* The same, for what may not run although the code around it does. *)
++let branch ~scopes kind exp lam =
++  event_before ~scopes exp
++    (Coverage_marker.add ~scopes kind exp.exp_loc lam)
++
+ let event_after ~scopes exp lam =
+   Translprim.event_after (of_location ~scopes exp.exp_loc) exp lam
+ 
+@@ -435,21 +440,21 @@
+       end
+   | Texp_ifthenelse(cond, ifso, Some ifnot) ->
+       Lifthenelse(transl_exp ~scopes cond,
+-                  event_before ~scopes ifso (transl_exp ~scopes ifso),
+-                  event_before ~scopes ifnot (transl_exp ~scopes ifnot))
++                  branch ~scopes Coverage_marker.Then ifso (transl_exp ~scopes ifso),
++                  branch ~scopes Coverage_marker.Else ifnot (transl_exp ~scopes ifnot))
+   | Texp_ifthenelse(cond, ifso, None) ->
+       Lifthenelse(transl_exp ~scopes cond,
+-                  event_before ~scopes ifso (transl_exp ~scopes ifso),
++                  branch ~scopes Coverage_marker.Then ifso (transl_exp ~scopes ifso),
+                   lambda_unit)
+   | Texp_sequence(expr1, expr2) ->
+       Lsequence(transl_exp ~scopes expr1,
+                 event_before ~scopes expr2 (transl_exp ~scopes expr2))
+   | Texp_while(cond, body) ->
+       Lwhile(transl_exp ~scopes cond,
+-             event_before ~scopes body (transl_exp ~scopes body))
++             branch ~scopes Coverage_marker.Loop body (transl_exp ~scopes body))
+   | Texp_for(param, _, low, high, dir, body) ->
+       Lfor(param, transl_exp ~scopes low, transl_exp ~scopes high, dir,
+-           event_before ~scopes body (transl_exp ~scopes body))
++           branch ~scopes Coverage_marker.Loop body (transl_exp ~scopes body))
+   | Texp_send(expr, met) ->
+       let lam =
+         let loc = of_location ~scopes e.exp_loc in
+@@ -624,7 +629,7 @@
+   List.split (List.map transl_with_shape expr_list)
+ 
+ and transl_guard ~scopes guard rhs =
+-  let expr = event_before ~scopes rhs (transl_exp ~scopes rhs) in
++  let expr = branch ~scopes Coverage_marker.Case rhs (transl_exp ~scopes rhs) in
+   match guard with
+   | None -> expr
+   | Some cond ->
+@@ -834,8 +839,10 @@
+         in
+         let params = List.map fst tparams in
+         ((Tupled, tparams, return),
+-         Matching.for_tupled_function ~scopes loc params
+-           (transl_tupled_cases ~scopes pats_expr_list) partial)
++         let origin = (List.hd cases).c_rhs.exp_loc in
++         Coverage_marker.add ~scopes ~origin Coverage_marker.Function loc
++           (Matching.for_tupled_function ~scopes loc params
++              (transl_tupled_cases ~scopes pats_expr_list) partial))
+     with Matching.Cannot_flatten ->
+       transl_curried_function ~scopes loc return repr params body
+       end
+@@ -845,7 +852,10 @@
+   let cases_param, body =
+     match body with
+     | Tfunction_body body ->
+-        None, event_before ~scopes body (transl_exp ~scopes body)
++        None,
++        (* The parser gives [let f x = body] a location like that of generated code. *)
++        Coverage_marker.add ~scopes ~origin:body.exp_loc Coverage_marker.Function loc
++          (event_before ~scopes body (transl_exp ~scopes body))
+     | Tfunction_cases { cases; partial; param; loc = cases_loc } ->
+         let kind =
+           match cases with
+@@ -864,7 +874,8 @@
+           Matching.for_function ~scopes cases_loc repr (Lvar param)
+             (transl_cases ~scopes cases) partial
+         in
+-        Some (param, kind), body
++        Some (param, kind),
++        Coverage_marker.add ~scopes ~origin:cases_loc Coverage_marker.Function loc body
+   in
+   let body, params =
+     List.fold_right (fun fp (body, params) ->
+@@ -1152,7 +1163,7 @@
+         iter_exn_names Translprim.add_exception_ident pe;
+         let rhs =
+           Misc.try_finally
+-            (fun () -> event_before ~scopes c_rhs
++            (fun () -> branch ~scopes Coverage_marker.Case c_rhs
+                          (transl_exp ~scopes c_rhs))
+             ~always:(fun () ->
+                 iter_exn_names Translprim.remove_exception_ident pe)
+diff -ruN b/Makefile c/Makefile
+--- b/Makefile	2026-12-29 17:27:50.394810512 +0100
++++ c/Makefile	2026-12-29 17:27:50.515232185 +0100
+@@ -170,6 +170,7 @@
+ lambda_SOURCES = $(addprefix lambda/, \
+   debuginfo.mli debuginfo.ml \
+   lambda.mli lambda.ml \
++  coverage_marker.mli coverage_marker.ml \
+   printlambda.mli printlambda.ml \
+   switch.mli switch.ml \
+   matching.mli matching.ml \
+@@ -236,6 +237,7 @@
+   asmcomp/strmatch.mli asmcomp/strmatch.ml \
+   asmcomp/cmmgen_state.mli asmcomp/cmmgen_state.ml \
+   asmcomp/cmm_helpers.mli asmcomp/cmm_helpers.ml \
++  asmcomp/fuzz_metadata.mli asmcomp/fuzz_metadata.ml \
+   asmcomp/afl_instrument.mli asmcomp/afl_instrument.ml \
+   asmcomp/thread_sanitizer.mli asmcomp/thread_sanitizer.ml \
+   asmcomp/cmmgen.mli asmcomp/cmmgen.ml \
+diff -ruN b/middle_end/closure/closure.ml c/middle_end/closure/closure.ml
+--- b/middle_end/closure/closure.ml	2026-12-29 17:27:50.353810949 +0100
++++ c/middle_end/closure/closure.ml	2026-12-29 17:27:50.510533583 +0100
+@@ -121,6 +121,8 @@
+   | Pfloatfield _ -> 1
+   | Psetfloatfield _ -> 1
+   | Pduprecord _ -> 10 + List.length args
++  (* So that the same functions are inlined with and without counters. *)
++  | Pccall p when Coverage_marker.is_marker p.prim_name -> 0
+   | Pccall p -> (if p.prim_alloc then 10 else 4) + List.length args
+   | Praise _ -> 4
+   | Pstringlength -> 5
+diff -ruN b/utils/clflags.ml c/utils/clflags.ml
+--- b/utils/clflags.ml	2026-12-29 17:27:50.367810800 +0100
++++ c/utils/clflags.ml	2026-12-29 17:27:50.513632843 +0100
+@@ -187,6 +187,7 @@
+ let inlining_report = ref false    (* -inlining-report *)
+ 
+ let afl_instrument = ref Config.afl_instrument (* -afl-instrument *)
++let fuzz_metadata = ref true            (* only in OCAMLPARAM *)
+ let afl_inst_ratio = ref 100           (* -afl-inst-ratio *)
+ 
+ let function_sections = ref false      (* -function-sections *)
+diff -ruN b/utils/clflags.mli c/utils/clflags.mli
+--- b/utils/clflags.mli	2026-12-29 17:27:50.376810703 +0100
++++ c/utils/clflags.mli	2026-12-29 17:27:50.514079746 +0100
+@@ -217,6 +217,9 @@
+ val dump_flambda_verbose : bool ref
+ val classic_inlining : bool ref
+ val afl_instrument : bool ref
++(* Whether objects describe their functions, see Fuzz_metadata. *)
++val fuzz_metadata : bool ref
++
+ val afl_inst_ratio : int ref
+ val function_sections : bool ref
+ 

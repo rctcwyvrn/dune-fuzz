@@ -1,0 +1,63 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797460341,
+        "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
+        "type": "github"
+      }
+    },
+    "ocaml-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1771322686,
+        "narHash": "sha256-I7NuUvZMzm1B6krINX9nEyogW7dmZXXKgqPIw1zj7i4=",
+        "owner": "ocaml",
+        "repo": "ocaml",
+        "rev": "152d7ca5dd2c67ecfece73f91aea5697f95178a5",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ocaml",
+        "ref": "5.4.1",
+        "repo": "ocaml",
+        "type": "github"
+      }
+    },
+    "ocaml-src-5_5": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792756343,
+        "narHash": "sha256-X34+uT2g1x6AcQZyiHoibmX1HnUT6+kvQ+Jy132eSZE=",
+        "owner": "ocaml",
+        "repo": "ocaml",
+        "rev": "c7b6787eb4c2b4a89e2c190e7ffdfa25082d1a6d",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ocaml",
+        "ref": "5.5.2",
+        "repo": "ocaml",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "ocaml-src": "ocaml-src",
+        "ocaml-src-5_5": "ocaml-src-5_5"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

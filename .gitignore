@@ -1,0 +1,4 @@
+/result*
+/driver/_build/
+.claude/
+/fuzz-out/

@@ -1,0 +1,14 @@
+--- a/src/expect_test_helpers_base.ml
++++ b/src/expect_test_helpers_base.ml
+@@ -1030,7 +1030,10 @@
+           [@nontail])
+       with
+       | false -> Ok ()
+-      | true -> Error (expect_test_output ~here ()))
++      | true ->
++        let output = expect_test_output ~here () in
++        (Base_quickcheck.Fuzz_hook.last_error := fun () -> output);
++        Error output)
+     [@nontail])
+   |> Result.iter_error ~f:(fun (input, output) ->
+     print_s_internal
