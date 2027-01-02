@@ -37,8 +37,8 @@ def counters(fuzzer, target, inputs):
         run = subprocess.run(
             ["afl-showmap", "-q", "-t", "10000", "-i", copies, "-o", maps]
             + ["--", os.path.abspath(fuzzer), target],
-            # States have no place in the source.
-            env=os.environ | {"DUNE_FUZZ_STATES": "0"},
+            # States and pairs have no place in the source.
+            env=os.environ | {"DUNE_FUZZ_STATES": "0", "DUNE_FUZZ_PAIRS": "0"},
             cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
         )
         reached = []

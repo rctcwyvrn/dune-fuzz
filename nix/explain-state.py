@@ -26,7 +26,7 @@ def last_at_most(table, a):
 # Reported states have no place in the source.
 run = subprocess.run(
     [fuzzer, *args], stderr=subprocess.PIPE, text=True, errors="replace",
-    env=os.environ | {"DUNE_FUZZ_STATES": "0"},
+    env=os.environ | {"DUNE_FUZZ_STATES": "0", "DUNE_FUZZ_PAIRS": "0"},
 )
 inputs, varying = [], set()
 guards, state, example = collections.Counter(), collections.Counter(), {}

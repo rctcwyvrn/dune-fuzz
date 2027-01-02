@@ -94,6 +94,25 @@ check() (
   echo "checked $name: $(grep -E '^execs_done' $stats | tr -s ' ')"
 )
 
+# With --pairs the map has room for 65536 pairs of branches as well, and some are found.
+check_pairs() (
+  cd "$(mktemp -d -p "$work")" || exit
+  unset AFL_BENCH_UNTIL_CRASH
+  local target flags
+  target=$(grep '^fuzz_planted_sequence ' "$fuzzers/targets" | head -n 1 | cut -d' ' -f2)
+  for flags in "" --pairs; do
+    "$fuzzers/bin/fuzz" fuzz_planted_sequence --target="$target" $flags -o "out$flags" -s 1 -V 5 > log 2>&1 || {
+      fail "pairs: afl-fuzz failed with '$flags'"
+      tail -20 log
+    }
+  done
+  stat() { sed -nE "s/^$1 +: ([0-9]+).*/\1/p" "$2/default/fuzzer_stats"; }
+  [ $(($(stat total_edges out--pairs) - $(stat total_edges out))) = 65536 ] || fail "pairs: the map has no room for them"
+  [ "$(stat edges_found out--pairs)" -gt "$(($(stat edges_found out) + 20))" ] || fail "pairs: none are counted"
+  echo "checked pairs: $(stat edges_found out) and $(stat edges_found out--pairs) found"
+)
+
+check_pairs &
 check fuzz_planted src/planted.ml "Quickcheck.test" "" "planted bug" "(input" &
 check fuzz_planted src/planted.ml "Quickcheck.test in a unit test" "" "planted bug" "(input" &
 check fuzz_planted src/planted.ml "quickcheck_m" "" "planted bug" "(input" "noise" &

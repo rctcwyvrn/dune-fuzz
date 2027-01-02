@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # usage: fuzz                                              list the targets
 #        fuzz [FUZZER] --target=FILE:LINE[#N] [afl-fuzz flags]
+#                             --pairs also counts pairs of branches as coverage
 #        fuzz [FUZZER] --target=FILE:LINE[#N] INPUT...     replay saved inputs
 #        fuzz [FUZZER] --target=FILE:LINE[#N] --state INPUT...
 #                             find what differs between runs of the same input, and why
@@ -31,6 +32,7 @@ rest=()
 for arg; do
   case $arg in
     --target=*) target=${arg#--target=}; continue ;;
+    --pairs) export DUNE_FUZZ_PAIRS=1; flags=1; continue ;;
     -i*) input=1 ;;
     -o*) output=1 ;;
     -t*) timeout=1 ;;

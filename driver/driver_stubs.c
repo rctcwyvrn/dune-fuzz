@@ -97,6 +97,9 @@ static int run_tests(char *exe, char *location) {
 
 /* From feedback_stubs.c. */
 extern void dune_fuzz_number_states(void);
+/* From pair_stubs.c. */
+extern void dune_fuzz_number_pairs(void);
+extern void dune_fuzz_count_pairs(int on);
 
 /* Gives guard N the index N + 5 in the coverage map, and makes the map just large enough.
    Before main, like in programs that clang instruments: AFL++'s own constructor, which has
@@ -104,6 +107,7 @@ extern void dune_fuzz_number_states(void);
 __attribute__((constructor(1000))) static void number_guards(void) {
   __sanitizer_cov_trace_pc_guard_init(__start_caml_afl_guards, __stop_caml_afl_guards);
   dune_fuzz_number_states();
+  dune_fuzz_number_pairs();
   ignored_counters = calloc(__afl_final_loc + 1, 1);
   if (ignored_counters == NULL) abort();
   caml_afl_area_ptr = ignored_counters;
@@ -202,6 +206,7 @@ extern void dune_fuzz_observe_comparisons(int on);
 
 value dune_fuzz_set_coverage(value on) {
   dune_fuzz_observe_comparisons(Bool_val(on));
+  dune_fuzz_count_pairs(Bool_val(on));
   caml_afl_area_ptr = Bool_val(on) ? __afl_area_ptr : ignored_counters;
   return Val_unit;
 }

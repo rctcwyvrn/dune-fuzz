@@ -92,6 +92,17 @@ structures. String comparisons are seen everywhere, integers only in code with c
 
 It makes runs slower and the queue larger. With several fuzzers on a target, use it for one of them.
 
+### Pairs of branches
+
+`--pairs` also counts as new coverage which branch ran after which, for code whose branches have all been reached:
+
+    nix run .#base_test -- --target=test_enum.ml:608 --pairs
+
+Only whether a pair was there counts, not how often. There is room for 65536, and two may share a place. The map is
+that much larger, and one short run of `jsonaf` was a third slower. Whether it finds bugs sooner is not known yet.
+The code for it is in every counter, and costs something even without `--pairs`: replaying saved inputs took 12 to
+15% longer for `jsonaf` and `email_message`, and 3% for `async_rpc_kernel`. The reports leave pairs out.
+
 ### Runs that take too much memory
 
 A run also fails if it asks for far more memory than its input explains:
@@ -200,7 +211,7 @@ such a harness only links as a fuzzer.
 4. `driver/` is linked in before the tests. It sets the hook, picks the target by location, starts AFL++'s
    fork server there, and runs up to 100,000 inputs per process. `compare_stubs.c` is behind
    `-r`, `allocation_stubs.c` limits memory, `feedback_stubs.c` counts the states that harnesses report,
-   `state_stubs.c` and `nix/explain-state.py` are behind `--state`, and `reports/` behind `--coverage`, `--diff`
+   `pair_stubs.c` is behind `--pairs`, `state_stubs.c` and `nix/explain-state.py` are behind `--state`, and `reports/` behind `--coverage`, `--diff`
    and `--search`.
 5. `nix/fuzz.sh` is the `fuzz` command. It adds seeds, and `mutator/sequence.c` for targets that take a
    list of operations.
@@ -211,6 +222,7 @@ Easy to break:
   `driver/driver.ml` (`takes_sequence`) and the seed in `fuzz.sh`. Change them together.
 - `inject.py` lists the functions that `driver/compare_stubs.c` and `driver/allocation_stubs.c` wrap. Change them
   together.
+- The size of the table of pairs is in `driver/pair_stubs.c`, `0005-branch-pairs.patch` and `tests/check.sh`.
 - Compiler patches exist once per OCaml version. Change both and check both.
 - Never instrument the patched quickcheck packages: that rewards exploring generators.
   `janestreet.nix` refuses it.
@@ -235,6 +247,8 @@ Easy to break:
   a hook, if one is set. `driver/compare_stubs.c` sets it while a property runs with `-r`, and hands
   them to AFL++. It ignores what looks like a pointer. Strings need no patch: the linker redirects
   the runtime's functions that compare them.
+- `0005-branch-pairs.patch` has each counter also mark the pair of it and the one before, in a table that
+  `driver/pair_stubs.c` provides with `--pairs`. Without one it does nothing.
 - `0003-branch-metadata.patch` marks branches while the source is still known, and has each
   executable describe itself in two sections that are not loaded. `.caml_fuzz.guards` has a line
   per counter, in the same order: file, line, column, kind, whether a ppx made the code, and

@@ -1,0 +1,86 @@
+diff -ruN a/asmcomp/afl_instrument.ml b/asmcomp/afl_instrument.ml
+--- a/asmcomp/afl_instrument.ml	2027-01-01 20:57:34.884756185 -0500
++++ b/asmcomp/afl_instrument.ml	2027-01-01 20:57:35.063776727 -0500
+@@ -49,24 +49,56 @@
+   Cop (Cload {memory_chunk; mutability=Asttypes.Mutable; is_atomic=false},
+        [address], dbg)
+ 
++(* Marks the pair of this branch and the one before, if the driver gave a table for them. Only
++   that it was there: how often would make too much look new. The indices of guards are small
++   and close together, so they are spread over the table by multiplying. All of it is inline,
++   since a call would cost registers even when there is no table. *)
++let pair_bits = 16
++
++let count_pair guard dbg =
++  let op operation args = Cop (operation, args, dbg) in
++  let previous = Cconst_symbol ("caml_afl_previous", dbg) in
++  let pairs = V.create_local "pairs" in
++  let here = V.create_local "here" in
++  let slot =
++    op Clsr
++      [op Cmuli [op Caddi [load Word_int previous dbg; Cvar here];
++                 Cconst_natint (0x9E3779B97F4A7C15n, dbg)];
++       Cconst_int (64 - pair_bits, dbg)]
++  in
++  Clet (VP.create pairs, load Word_int (Cconst_symbol ("caml_afl_pairs", dbg)) dbg,
++    Cifthenelse (op (Ccmpi Cne) [Cvar pairs; Cconst_int (0, dbg)], dbg,
++      Clet (VP.create here, guard,
++        Csequence (
++          op (Cstore (Byte_unsigned, Assignment))
++            [op Cadda [Cvar pairs; slot]; Cconst_int (1, dbg)],
++          (* Odd, and not 1, so that A then B is not B then A. *)
++          op (Cstore (Word_int, Assignment))
++            [previous; op Cmuli [Cvar here; Cconst_int (0x2545F491, dbg)]])),
++      dbg, Ctuple [], dbg))
++
+ let count place kind =
+   if !Clflags.afl_inst_ratio < 100 &&
+     Random.int 100 >= !Clflags.afl_inst_ratio then Ctuple [] else
+   let guard = new_guard place kind in
+   let dbg = place.dbg in
++  let index = V.create_local "index" in
+   let counter = V.create_local "counter" in
+   (* shared_mem[guard]++ *)
+-  Clet (VP.create counter,
+-    Cop (Cadda,
+-         [load Word_int (Cconst_symbol ("caml_afl_area_ptr", dbg)) dbg;
+-          load Thirtytwo_unsigned guard dbg],
+-         dbg),
+-    Cop (Cstore (Byte_unsigned, Assignment),
+-         [Cvar counter;
+-          Cop (Caddi,
+-               [load Byte_unsigned (Cvar counter) dbg; Cconst_int (1, dbg)],
+-               dbg)],
+-         dbg))
++  Clet (VP.create index, load Thirtytwo_unsigned guard dbg,
++    Csequence (
++      Clet (VP.create counter,
++        Cop (Cadda,
++             [load Word_int (Cconst_symbol ("caml_afl_area_ptr", dbg)) dbg;
++              Cvar index],
++             dbg),
++        Cop (Cstore (Byte_unsigned, Assignment),
++             [Cvar counter;
++              Cop (Caddi,
++                   [load Byte_unsigned (Cvar counter) dbg; Cconst_int (1, dbg)],
++                   dbg)],
++             dbg)),
++      count_pair (Cvar index) dbg))
+ 
+ let marker = function
+   | Cop (Cextcall (name, _, _, _), [], dbg) ->
+diff -ruN a/runtime/afl.c b/runtime/afl.c
+--- a/runtime/afl.c	2027-01-01 20:57:34.885107354 -0500
++++ b/runtime/afl.c	2027-01-01 20:57:35.063989906 -0500
+@@ -26,6 +26,11 @@
+ static unsigned char unused_counter[1];
+ unsigned char * caml_afl_area_ptr = unused_counter;
+ 
++/* A table of 65536 pairs of branches that ran one after the other, or NULL. The driver sets
++   it, and sets the previous branch to 0 before each run. */
++unsigned char * caml_afl_pairs = NULL;
++uintnat caml_afl_previous = 0;
++
+ /* Code with counters calls caml_afl_compare with both sides of a comparison of integers,
+    unless this is NULL. The driver sets it. [place] tells comparisons apart. */
+ void (*caml_afl_compare_hook)(void * place, intnat left, intnat right) = NULL;
