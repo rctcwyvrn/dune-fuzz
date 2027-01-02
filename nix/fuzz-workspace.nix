@@ -93,6 +93,9 @@ stdenv.mkDerivation (
           xargs -0 cp --parents -t $out/share/coverage/source
       )
       patchShebangs $out/bin/fuzz
+      mkdir -p $out/share/fuzz
+      python3 -I $out/libexec/manifest.py $out --aflplusplus ${aflplusplus}/bin \
+        --mutator ${mutator}/lib/sequence.so > $out/share/fuzz/manifest.json
       wrapProgram $out/bin/fuzz --prefix PATH : ${lib.makeBinPath [ aflplusplus python3 binutils-unwrapped ]} \
         --set-default DUNE_FUZZ_MUTATOR ${mutator}/lib/sequence.so
       runHook postInstall

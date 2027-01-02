@@ -220,6 +220,8 @@ Easy to break:
 
 - The format of operation records is shared by `splittable_random.patch`, `mutator/sequence.c`,
   `driver/driver.ml` (`takes_sequence`) and the seed in `fuzz.sh`. Change them together.
+- `share/fuzz/manifest.json` and `fuzz --error` are read by fuzz-warden (its `INTERFACE.md`). The names of targets and
+  the lines of errors are keys to what it has found in months: changing how they are made loses that.
 - `inject.py` lists the functions that `driver/compare_stubs.c` and `driver/allocation_stubs.c` wrap. Change them
   together.
 - The size of the table of pairs is in `driver/pair_stubs.c`, `0005-branch-pairs.patch` and `tests/check.sh`.
@@ -236,7 +238,8 @@ Easy to break:
   a hook and gives each element of a list its own bytes. The patches for `ppx_quick_test` and
   `expect_test_helpers_base` only pass on error messages.
 - `inject.py` adds an executable per test library to a copy of the project.
-- `reports/` has the scripts behind `--coverage`, and reads the metadata for `--state`.
+- `reports/` has the scripts behind `--coverage`, and reads the metadata for `--state`. `manifest.py` describes a
+  package for other tools, and `error.py` is behind `--error`.
 - `driver/` sets the hook and connects to AFL++, which runs many inputs per process.
 - `nix/aflplusplus.nix` builds AFL++ 5.05c, the first release with `-J`.
 - OCaml's `-afl-instrument` provides the counters, one per function and branch. The patch

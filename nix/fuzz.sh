@@ -12,6 +12,8 @@
 #                             print what only one of the two reaches
 #        fuzz [FUZZER] --target=FILE:LINE[#N] --search FILE:LINE[:COLUMN] INPUT...
 #                             print the inputs that reach a line, the smallest first
+#        fuzz --error < OUTPUT                             what went wrong in a replay that
+#                             printed OUTPUT, in one line that leaves out the input's data
 # FUZZER is only needed if several have that target. Without -o, afl-fuzz writes to
 # fuzz-out/TARGET, and continues what it finds there.
 set -eu
@@ -21,6 +23,10 @@ targets=$here/../targets
 if [ $# = 0 ]; then
   cat "$targets"
   exit
+fi
+
+if [ "$1" = --error ]; then
+  exec python3 -I "$here/../libexec/error.py"
 fi
 
 fuzzer=

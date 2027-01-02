@@ -129,6 +129,22 @@ check fuzz_planted_allocation allocation/planted_allocation.ml "at once, caught"
 check fuzz_planted_allocation allocation/planted_allocation.ml "in total" "" "too much memory in total" &
 wait
 
+# The manifest describes every target, and its names have no line numbers.
+check_manifest() (
+  local manifest=$fuzzers/share/fuzz/manifest.json
+  [ "$(grep -c '"name":' "$manifest")" = "$(wc -l < "$fuzzers/targets")" ] || fail "manifest: targets are missing"
+  grep -q '"name": "sequence/planted_sequence.ml/handles"' "$manifest" || fail "manifest: a name is wrong"
+  [ "$(grep -c '"operations": true' "$manifest")" = "$(grep -c '^fuzz_planted_sequence ' "$fuzzers/targets")" ] ||
+    fail "manifest: other targets than the sequences take operations"
+  ! grep -qE '"name": ".*:[0-9]+' "$manifest" || fail "manifest: a name has a line number"
+  # As a replay prints it.
+  local said
+  said=$(printf 'running F\n("x: test failed"\n (input (1 2))\n (error\n  (("lost 12 items" (at 7)) ("Raised at z"))))' |
+    "$fuzzers/bin/fuzz" --error)
+  [ "$said" = "lost N items: at" ] || fail "--error says '$said'"
+)
+check_manifest
+
 [ "$(wc -l < "$fuzzers/targets")" = 15 ] || {
   fail "expected 15 targets:"
   cat "$fuzzers/targets"
