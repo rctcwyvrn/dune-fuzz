@@ -47,7 +47,8 @@
             ];
           };
         in
-        pkgs.runCommand "check-planted" { nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.lcov ]; } ''
+        pkgs.runCommand "check-planted" { nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.lcov pkgs.python3 ]; } ''
+          python3 -I ${./tests/names.py} ${./reports}
           bash ${./tests/check.sh} ${fuzzers} ${./tests/planted}
           touch $out
         '';
