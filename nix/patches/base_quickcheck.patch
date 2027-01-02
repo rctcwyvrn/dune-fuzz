@@ -1,3 +1,75 @@
+--- a/ppx_quickcheck/expander/clause_syntax.ml
++++ b/ppx_quickcheck/expander/clause_syntax.ml
+@@ -19,6 +19,7 @@ module Variant = struct
+ 
+   let salt t = Some t.position
+   let location t = t.ast.pcd_loc
++  let name t = t.ast.pcd_name.txt
+ 
+   let weight_attribute =
+     Attribute.declare
+@@ -109,6 +110,12 @@ module Polymorphic_variant = struct
+ 
+   let location t = t.prf_loc
+ 
++  let name t =
++    match t.prf_desc with
++    | Rtag (label, _, _) -> label.txt
++    | Rinherit core_type -> "#" ^ string_of_core_type core_type
++  ;;
++
+   let weight_attribute =
+     Attribute.declare
+       "quickcheck.weight"
+--- a/ppx_quickcheck/expander/clause_syntax_intf.ml
++++ b/ppx_quickcheck/expander/clause_syntax_intf.ml
+@@ -14,6 +14,9 @@ module type S = sig
+   (** location of the clause's definition *)
+   val location : t -> location
+ 
++  (** what identifies the clause within its type *)
++  val name : t -> string
++
+   (** weight of the clause relative to other clauses in the generator distribution, or
+       [None] if the clause should be excluded from the distribution *)
+   val weight : t -> expression option
+--- a/ppx_quickcheck/expander/ppx_generator_expander.ml
++++ b/ppx_quickcheck/expander/ppx_generator_expander.ml
+@@ -111,6 +111,9 @@ let variant
+       ~portable_value
+       (List.map (Clause.core_type_list clause) ~f:generator_of_core_type)
+   in
++  let names ~loc clauses =
++    elist ~loc (List.map clauses ~f:(fun clause -> estring ~loc (Clause.name clause)))
++  in
+   let make_pair clause =
+     Option.map (Clause.weight clause) ~f:(fun weight ->
+       pexp_tuple
+@@ -130,7 +133,8 @@ let variant
+   | [], clauses | clauses, [] ->
+     let pairs = List.filter_map clauses ~f:make_pair in
+     [%expr
+-      Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union
++      Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union_by_name
++        ~names:[%e names ~loc clauses]
+         [%e elist ~loc pairs]]
+   | recursive_clauses, nonrecursive_clauses ->
+     let size_pat, size_expr = gensym "size" loc in
+@@ -165,10 +169,12 @@ let variant
+     let body =
+       [%expr
+         let [%p nonrec_pat] =
+-          Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union
++          Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union_by_name
++            ~names:[%e names ~loc nonrecursive_clauses]
+             [%e elist ~loc nonrec_exprs]
+         and [%p rec_pat] =
+-          Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union
++          Ppx_quickcheck_runtime.Base_quickcheck.Generator.weighted_union_by_name
++            ~names:[%e names ~loc (nonrecursive_clauses @ recursive_clauses)]
+             [%e elist ~loc (nonrec_exprs @ rec_exprs)]
+         in
+         Ppx_quickcheck_runtime.Base_quickcheck.Generator.bind
 --- a/src/base_quickcheck.ml
 +++ b/src/base_quickcheck.ml
 @@ -3,6 +3,7 @@ module Observer = Observer
@@ -42,7 +114,47 @@
 +val last_error : (unit -> string) ref
 --- a/src/generator.ml
 +++ b/src/generator.ml
-@@ -312,6 +312,8 @@ let sizes ?(min_length = 0) ?(max_length = Int.max_value) () =
+@@ -248,6 +248,39 @@ include struct
+ end
+ 
+ let weighted_union alist = join (of_weighted_list alist)
++
++(* A hash in (0, 1). *)
++let unit_hash name slot =
++  let open Int.O in
++  let x = (name + slot) * 0x1e37_79b9_7f4a_7c15 in
++  let x = (x lxor (x lsr 32)) * 0x1f58_476d_1ce4_e5b9 in
++  let x = x lxor (x lsr 29) in
++  (Float.of_int (x land 0xffff_ffff) +. 0.5) /. 0x1p32
++;;
++
++(* Rendezvous hashing: the least [-log hash / weight] wins, which is the clause with a chance
++   in proportion to its weight. A change to one clause leaves the order of the others as it is. *)
++let weighted_union_by_name ~names alist =
++  let (_ : float) = total_weight alist in
++  let names = Array.of_list_map names ~f:(fun name -> String.hash name * 4096) in
++  let weights = Array.of_list_map alist ~f:fst in
++  let clauses = Array.of_list_map alist ~f:snd in
++  create (fun ~size ~random ->
++    (* Of the two bytes that this takes, the last four bits make no difference. *)
++    let slot = Float.to_int (Splittable_random.unit_float random *. 4096.) in
++    let best = ref (-1) in
++    let least = ref Float.infinity in
++    for i = 0 to Array.length names - 1 do
++      if Float.( > ) weights.(i) 0.
++      then (
++        let score = -.Float.log (unit_hash names.(i) slot) /. weights.(i) in
++        if Float.( < ) score !least
++        then (
++          least := score;
++          best := i))
++    done;
++    generate clauses.(!best) ~size ~random)
++;;
+ let of_lazy lazy_t = create (fun ~size ~random -> generate (force lazy_t) ~size ~random)
+ 
+ let of_portable_lazy portable_lazy_t =
+@@ -312,6 +345,8 @@ let sizes ?(min_length = 0) ?(max_length = Int.max_value) () =
      if len = 0
      then []
      else (
@@ -51,7 +163,7 @@
        let sizes = Array.init len ~f:(fun _ -> 0) in
        let remaining = size - (len - min_length) in
        let max_index = len - 1 in
-@@ -336,7 +338,7 @@ let or_null value_t = union [ map unit ~f:(fun () -> Null); map value_t ~f:Or_nu
+@@ -336,7 +371,7 @@ let or_null value_t = union [ map unit ~f:(fun () -> Null); map value_t ~f:Or_nu
  let either fst_t snd_t = union [ map fst_t ~f:Either.first; map snd_t ~f:Either.second ]
  let result ok_t err_t = map (either ok_t err_t) ~f:Result.of_either
  
@@ -60,7 +172,7 @@
    let open Syntax.Let_syntax in
    let%bind sizes = sizes ?min_length ?max_length () in
    List.map sizes ~f:(fun size -> with_size ~size elt_gen |> Maybe_portable.wrap)
-@@ -344,6 +346,27 @@ let list_generic ?min_length ?max_length elt_gen =
+@@ -344,6 +379,27 @@ let list_generic ?min_length ?max_length elt_gen =
    |> all
  ;;
  
@@ -88,6 +200,20 @@
  let list elt_gen = list_generic elt_gen
  let list_non_empty elt_gen = list_generic ~min_length:1 elt_gen
  
+--- a/src/generator_intf.ml
++++ b/src/generator_intf.ml
+@@ -227,6 +227,11 @@ module type Generator = sig
+       strictly positive sum. *)
+   val weighted_union : 'a. (float * 'a t) list -> 'a t
+ 
++  (** Like [weighted_union], for clauses with names. The same bytes of a fuzzer still
++      choose the same clause after others were added, removed or moved, unless a new one
++      takes its place. [names] has one for each clause. Derived generators use this. *)
++  val weighted_union_by_name : 'a. names:string list -> (float * 'a t) list -> 'a t
++
+   (** Like [recursive_union], with explicit weights for each clause. Weights must be
+       non-negative and the recursive case weights must have a strictly positive sum. *)
+   val weighted_recursive_union
 --- a/src/test.ml
 +++ b/src/test.ml
 @@ -99,6 +99,23 @@ let input_sequence ~config ~examples ~generator =

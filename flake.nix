@@ -69,6 +69,30 @@
             bash ${./tests/metadata/check.sh} ${./tests/metadata}
             touch $out
           '';
+
+      # What a saved input chooses has to survive changes to the type of a harness's operations.
+      checkChoices =
+        fuzz:
+        pkgs.runCommandCC "check-choices"
+          {
+            nativeBuildInputs = with fuzz.ocamlPackages; [
+              ocaml
+              findlib
+              dune_3
+            ];
+            buildInputs = with fuzz.ocamlPackages; [
+              base_quickcheck
+              ppx_base
+              stdio
+            ];
+          }
+          ''
+            cp -r ${./tests/choices} source
+            chmod -R u+w source
+            cd source
+            dune exec --cache=disabled ./choices.exe
+            touch $out
+          '';
     in
     {
       lib = { inherit mkFuzz; };
@@ -117,6 +141,8 @@
         pairs-5_5 = checkPlanted pairs-5_5 "pairs";
         metadata = checkMetadata fuzz;
         metadata-5_5 = checkMetadata fuzz-5_5;
+        choices = checkChoices fuzz;
+        choices-5_5 = checkChoices fuzz-5_5;
       };
 
       devShells.${system}.default = pkgs.mkShell {

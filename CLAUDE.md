@@ -42,8 +42,8 @@ them and patches that fix them out of the files, the commit messages and the his
     nix run .#jsonaf -- --target=FILE:LINE --diff A B       # what only one of two campaigns reaches
     nix run .#jsonaf -- --target=FILE:LINE --search FILE:LINE INPUT... # inputs that reach a line
     nix run .#afl-whatsup -- -n -d DIR                      # status; DIR is what afl-fuzz got as -o
-    nix flake check                                         # planted bugs, branch metadata and --pairs, 5.4 and 5.5
-    nix build .#checks.x86_64-linux.planted                 # one of them; also metadata, pairs, *-5_5
+    nix flake check                                         # planted bugs, metadata, --pairs, choices; 5.4 and 5.5
+    nix build .#checks.x86_64-linux.planted                 # one of them; also metadata, pairs, choices, *-5_5
     nix develop -c sh -c 'cd driver && dune build'          # only the driver, quickly
 
 - The flake only sees files that git knows: `git add -N` new ones, or the build acts as if they were
@@ -173,6 +173,17 @@ usual and are not fuzzed. Neither are tests that only replay a fixed sample.
 
 `~examples`, `~trials` and `~seed` are ignored. Expect-test output is not compared.
 
+## Changing a harness that has saved inputs
+
+Derived generators choose a constructor by its name: each gets a score from a hash of its name and the bytes, scaled by
+its weight, and the best wins. So saved inputs keep their meaning when constructors are added, removed or moved, except
+where a new one wins. In an RPC harness, such changes cost the inputs of a minute 0 to 3% of their branches on average, 5 to
+10% when the choice went by position. Planted bugs were found as fast. Longer campaigns are not measured.
+
+- **Renaming** a constructor is removing one and adding another.
+- **Not covered:** another field in a constructor or record, and lists written by hand, as in `weighted_union`, `of_list`
+  or the words of `tests/fragment.ml`. These still go by position. Adding at the end loses less than in the middle.
+
 ## Sequences of operations
 
 To fuzz something stateful, write a property that takes a list of operations and applies
@@ -230,6 +241,8 @@ Easy to break:
   together.
 - The size of the table of pairs is in `driver/pair_stubs.c`, `nix/patches/ocaml-pairs/` and
   `tests/check.sh`.
+- How a name and two bytes lead to a constructor (`weighted_union_by_name`) is what all saved inputs rely on. Any
+  change to it makes them mean something else. `tests/choices` only compares types, not versions of the patch.
 - Compiler patches exist once per OCaml version. Change both and check both.
 - Never instrument the patched quickcheck packages: that rewards exploring generators.
   `janestreet.nix` refuses it.
@@ -240,7 +253,8 @@ Easy to break:
 
 - `nix/janestreet.nix` builds the libraries, with patches from `nix/patches/`:
   `splittable_random` can draw from given bytes, and `base_quickcheck` hands its tests to
-  a hook and gives each element of a list its own bytes. The patches for `ppx_quick_test` and
+  a hook, gives each element of a list its own bytes, and has derived generators choose by name
+  (`weighted_union_by_name`; `ppx_quickcheck` is in the same package). The patches for `ppx_quick_test` and
   `expect_test_helpers_base` only pass on error messages.
 - `inject.py` adds an executable per test library to a copy of the project.
 - `reports/` has the scripts behind `--coverage`, and reads the metadata for `--state`. `manifest.py` describes a
@@ -266,8 +280,8 @@ Easy to break:
   leaves it out.
 
 `nix flake check` compares the metadata of a small program (`tests/metadata`) with its known
-branches, and fuzzes a small project with planted bugs, in `tests/planted`, on both OCaml
-versions.
+branches, fuzzes a small project with planted bugs, in `tests/planted`, and compares what two
+versions of a type make of every choice (`tests/choices`), on both OCaml versions.
 
 To move to another release, regenerate the lock and see whether the patches still apply:
 
