@@ -9,9 +9,9 @@ becomes a target, how it works, and the rules for changing it. Keep both in step
 
 ## Licence
 
-Everything here is under the **Fuzz Around and Find Out License, version 1** (`LICENSE`), except the patches. It has
-the terms of GPLv3 with changes in sections 0, 2, 9, 13 and 14. Section 13 is the one that matters: the software is
-for Good, not Evil, and the primary contributors decide which is which.
+Everything here is under the **Fuzz Around and Find Out License, version 2** (`LICENSE`), except the patches. It is the
+Hippocratic License 3.0 with all of its modules, changed in the title, 1.9 to 1.11 and 8.1, and with two sections of
+our own: 9, whoever distributes a build shares its source, and 10, no Evil, where the Author (lily) decides what that is.
 
 - **It is not the GPL, not MIT, and not open source** by the usual definition. Do not call it any of these, in
   documentation, in metadata such as `meta.license`, or in a description of the repository.
@@ -25,7 +25,7 @@ for Good, not Evil, and the primary contributors decide which is which.
   library under test is under the GPL. Running it privately is fine.
 - **Do not edit `LICENSE`** unless asked to. The same text is in github.com/rctcwyvrn/fuzz-around-and-find-out-license
   and in fuzz-warden; a change goes to all three, and a change of meaning is a new version.
-- The notice to use: `Copyright (C) 2026 lily. Licensed under the Fuzz Around and Find Out License, version 1.`
+- The notice to use: `Copyright (C) 2026 lily (Author). Licensed under the Fuzz Around and Find Out License, version 2.`
 
 ## Unreported bugs stay out of the repository
 

@@ -42,6 +42,8 @@ is an example of tests written for fuzzing.
 
 ## Licence
 
-Copyright (C) 2026 lily. [Fuzz Around and Find Out License](LICENSE), version 1: the terms of GPLv3, plus the rule
-that the software is for Good, not Evil. So it is copyleft, but not open source by the usual definition, and not
-compatible with the GPL. The patches in `nix/patches/` are under the licences of the projects that they change.
+Copyright (C) 2026 lily (Author). [Fuzz Around and Find Out License](LICENSE), version 2: the Hippocratic License 3.0
+with all of its modules, plus sharing of source code, plus the rule to do no evil, where the Author decides what is
+evil. It rules out many uses and users, so read it first. It is copyleft, but not open source by the usual definition,
+and not compatible with the GPL. The patches in `nix/patches/` are under the licences of the projects
+that they change. Earlier versions of this repository keep the licence they had.
