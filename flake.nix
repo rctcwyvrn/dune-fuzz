@@ -31,10 +31,12 @@
         );
       fuzz = mkFuzz { };
       fuzz-5_5 = mkFuzz { ocamlSrc = ocaml-src-5_5; };
+      pairs = mkFuzz { pairs = true; };
+      pairs-5_5 = mkFuzz { ocamlSrc = ocaml-src-5_5; pairs = true; };
 
       # Fuzzes a small project with planted bugs.
       checkPlanted =
-        fuzz:
+        fuzz: only:
         let
           fuzzers = fuzz.fuzzWorkspace {
             name = "planted";
@@ -49,7 +51,7 @@
         in
         pkgs.runCommand "check-planted" { nativeBuildInputs = [ pkgs.binutils-unwrapped pkgs.lcov pkgs.python3 ]; } ''
           python3 -I ${./tests/names.py} ${./reports}
-          bash ${./tests/check.sh} ${fuzzers} ${./tests/planted}
+          bash ${./tests/check.sh} ${fuzzers} ${./tests/planted} ${only}
           touch $out
         '';
 
@@ -109,8 +111,10 @@
       };
 
       checks.${system} = {
-        planted = checkPlanted fuzz;
-        planted-5_5 = checkPlanted fuzz-5_5;
+        planted = checkPlanted fuzz "";
+        planted-5_5 = checkPlanted fuzz-5_5 "";
+        pairs = checkPlanted pairs "pairs";
+        pairs-5_5 = checkPlanted pairs-5_5 "pairs";
         metadata = checkMetadata fuzz;
         metadata-5_5 = checkMetadata fuzz-5_5;
       };

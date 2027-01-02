@@ -1,7 +1,8 @@
-# usage: check.sh FUZZERS SOURCE
-# Every planted bug must be listed, found, explained and reproduced.
+# usage: check.sh FUZZERS SOURCE [pairs]
+# Every planted bug must be listed, found, explained and reproduced. With "pairs", for fuzzers that
+# were built for --pairs, only checks that these are counted.
 set -u
-fuzzers=$1 source=$2
+fuzzers=$1 source=$2 only=${3-}
 work=$(mktemp -d)
 # Several run at once, in a sandbox that may not have as many cores.
 export AFL_NO_UI=1 AFL_NO_AFFINITY=1 AFL_BENCH_UNTIL_CRASH=1
@@ -112,7 +113,15 @@ check_pairs() (
   echo "checked pairs: $(stat edges_found out) and $(stat edges_found out--pairs) found"
 )
 
-check_pairs &
+if [ "$only" = pairs ]; then
+  check_pairs
+  [ ! -e "$work/failures" ]
+  exit
+fi
+
+"$fuzzers/bin/fuzz" fuzz_planted_sequence --target="$(grep '^fuzz_planted_sequence ' "$fuzzers/targets" | head -n 1 | cut -d' ' -f2)" \
+  --pairs -o "$work/refused" -V 5 > "$work/refusal" 2>&1 && fail "--pairs works without being built for it"
+grep -q 'built with pairs = true' "$work/refusal" || fail "--pairs does not say what it needs"
 check fuzz_planted src/planted.ml "Quickcheck.test" "" "planted bug" "(input" &
 check fuzz_planted src/planted.ml "Quickcheck.test in a unit test" "" "planted bug" "(input" &
 check fuzz_planted src/planted.ml "quickcheck_m" "" "planted bug" "(input" "noise" &

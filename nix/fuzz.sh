@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # usage: fuzz                                              list the targets
 #        fuzz [FUZZER] --target=FILE:LINE[#N] [afl-fuzz flags]
-#                             --pairs also counts pairs of branches as coverage
+#                             --pairs also counts pairs of branches as coverage, if it was
+#                             built for that
 #        fuzz [FUZZER] --target=FILE:LINE[#N] INPUT...     replay saved inputs
 #        fuzz [FUZZER] --target=FILE:LINE[#N] --state INPUT...
 #                             find what differs between runs of the same input, and why
@@ -72,6 +73,10 @@ if [ -z "$flags" ] && [ ${#rest[@]} -gt 0 ]; then
   exec "$here/$fuzzer" "--target=$target" "${rest[@]}"
 fi
 
+if [ -n "${DUNE_FUZZ_PAIRS-}" ]; then
+  # Says so if it was not built for that. afl-fuzz would only say that the target fails.
+  "$here/$fuzzer" --help > /dev/null || exit 2
+fi
 defaults=()
 if [ -z "$output" ]; then
   output=fuzz-out/${target//[\/#:]/_}

@@ -42,8 +42,8 @@ them and patches that fix them out of the files, the commit messages and the his
     nix run .#jsonaf -- --target=FILE:LINE --diff A B       # what only one of two campaigns reaches
     nix run .#jsonaf -- --target=FILE:LINE --search FILE:LINE INPUT... # inputs that reach a line
     nix run .#afl-whatsup -- -n -d DIR                      # status; DIR is what afl-fuzz got as -o
-    nix flake check                                         # planted bugs and branch metadata, 5.4 and 5.5
-    nix build .#checks.x86_64-linux.planted                 # one of them; also metadata, *-5_5
+    nix flake check                                         # planted bugs, branch metadata and --pairs, 5.4 and 5.5
+    nix build .#checks.x86_64-linux.planted                 # one of them; also metadata, pairs, *-5_5
     nix develop -c sh -c 'cd driver && dune build'          # only the driver, quickly
 
 - The flake only sees files that git knows: `git add -N` new ones, or the build acts as if they were
@@ -94,14 +94,17 @@ It makes runs slower and the queue larger. With several fuzzers on a target, use
 
 ### Pairs of branches
 
-`--pairs` also counts as new coverage which branch ran after which, for code whose branches have all been reached:
+An experiment for code whose branches have all been reached: which branch ran after which counts as new coverage
+too. It needs fuzzers from `mkFuzz { pairs = true; }`, which has a compiler of its own, and then `--pairs`. Other
+fuzzers refuse that option.
 
-    nix run .#base_test -- --target=test_enum.ml:608 --pairs
-
-Only whether a pair was there counts, not how often. There is room for 65536, and two may share a place. The map is
-that much larger, and one short run of `jsonaf` was a third slower. Whether it finds bugs sooner is not known yet.
-The code for it is in every counter, and costs something even without `--pairs`: replaying saved inputs took 12 to
-15% longer for `jsonaf` and `email_message`, and 3% for `async_rpc_kernel`. The reports leave pairs out.
+- **Do not expect it to help.** Three planted bugs in an RPC library, 8 seeds a side, up to 5 minutes: two took a
+  median of 263 and 210 s with pairs, and 102 s each without. The queue was twice as long, at the same speed. The
+  third was found within seconds either way. Parsers and longer campaigns are not measured.
+- Such a build is slower even without the option: replaying saved inputs took 12 to 15% longer for `jsonaf` and
+  `email_message`, and 3% for `async_rpc_kernel`.
+- Only whether a pair was there counts, not how often. There is room for 65536, and two may share a place. The
+  reports leave pairs out.
 
 ### Runs that take too much memory
 
@@ -131,6 +134,7 @@ The README has an example.
 - `ocamlSrc`: the source tree of the OCaml release to use, by default the `ocaml-src` input.
 - `instrument`: Jane Street packages that get counters when they are dependencies. The
   default is Base and Core. The project itself always gets them.
+- `pairs`: whether fuzzers can take `--pairs`, see above. Off by default.
 - `pkgs` and `ocamlPackages`: the package set to extend.
 
 and returns:
@@ -211,8 +215,8 @@ such a harness only links as a fuzzer.
 4. `driver/` is linked in before the tests. It sets the hook, picks the target by location, starts AFL++'s
    fork server there, and runs up to 100,000 inputs per process. `compare_stubs.c` is behind
    `-r`, `allocation_stubs.c` limits memory, `feedback_stubs.c` counts the states that harnesses report,
-   `pair_stubs.c` is behind `--pairs`, `state_stubs.c` and `nix/explain-state.py` are behind `--state`, and `reports/` behind `--coverage`, `--diff`
-   and `--search`.
+   `pair_stubs.c` is behind `--pairs`, `state_stubs.c` and `nix/explain-state.py` are behind `--state`, and
+   `reports/` behind `--coverage`, `--diff` and `--search`.
 5. `nix/fuzz.sh` is the `fuzz` command. It adds seeds, and `mutator/sequence.c` for targets that take a
    list of operations.
 
@@ -224,7 +228,8 @@ Easy to break:
   the lines of errors are keys to what it has found in months: changing how they are made loses that.
 - `inject.py` lists the functions that `driver/compare_stubs.c` and `driver/allocation_stubs.c` wrap. Change them
   together.
-- The size of the table of pairs is in `driver/pair_stubs.c`, `0005-branch-pairs.patch` and `tests/check.sh`.
+- The size of the table of pairs is in `driver/pair_stubs.c`, `nix/patches/ocaml-pairs/` and
+  `tests/check.sh`.
 - Compiler patches exist once per OCaml version. Change both and check both.
 - Never instrument the patched quickcheck packages: that rewards exploring generators.
   `janestreet.nix` refuses it.
@@ -250,8 +255,8 @@ Easy to break:
   a hook, if one is set. `driver/compare_stubs.c` sets it while a property runs with `-r`, and hands
   them to AFL++. It ignores what looks like a pointer. Strings need no patch: the linker redirects
   the runtime's functions that compare them.
-- `0005-branch-pairs.patch` has each counter also mark the pair of it and the one before, in a table that
-  `driver/pair_stubs.c` provides with `--pairs`. Without one it does nothing.
+- `nix/patches/ocaml-pairs/` is only applied with `pairs = true`. It has each counter also mark the pair of it and
+  the one before, in a table that `driver/pair_stubs.c` provides with `--pairs`.
 - `0003-branch-metadata.patch` marks branches while the source is still known, and has each
   executable describe itself in two sections that are not loaded. `.caml_fuzz.guards` has a line
   per counter, in the same order: file, line, column, kind, whether a ppx made the code, and

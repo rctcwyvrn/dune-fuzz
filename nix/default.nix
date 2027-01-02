@@ -2,7 +2,14 @@
   pkgs,
   # Source tree of the OCaml release to patch and build everything with.
   ocamlSrc,
-  ocamlPackages ? pkgs.ocaml-ng.mkOcamlPackages (pkgs.callPackage ./ocaml.nix { src = ocamlSrc; }),
+  # Whether fuzzers can take --pairs. Needs a compiler of its own, and makes every run slower.
+  pairs ? false,
+  ocamlPackages ? pkgs.ocaml-ng.mkOcamlPackages (
+    pkgs.callPackage ./ocaml.nix {
+      src = ocamlSrc;
+      inherit pairs;
+    }
+  ),
   # Jane Street packages that get coverage counters when they are dependencies.
   # The code being fuzzed always does.
   instrument ? [

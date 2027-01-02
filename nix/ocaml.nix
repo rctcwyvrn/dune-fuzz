@@ -1,5 +1,11 @@
 # The OCaml compiler from a source tree, with the patches for its version.
-{ lib, pkgs, src }:
+{
+  lib,
+  pkgs,
+  src,
+  # Whether code with counters can count pairs of branches too. That makes all of it slower.
+  pairs ? false,
+}:
 
 let
   version = lib.head (lib.splitString "\n" (lib.readFile "${src}/VERSION"));
@@ -14,7 +20,8 @@ base.overrideAttrs {
   pname = "ocaml-fuzz";
   inherit version src;
   # In order of their number.
-  patches = lib.filter (file: lib.hasSuffix ".patch" (toString file)) (lib.filesystem.listFilesRecursive patchDir);
+  patches = lib.filter (file: lib.hasSuffix ".patch" (toString file)) (lib.filesystem.listFilesRecursive patchDir)
+    ++ lib.optional pairs (./patches/ocaml-pairs + "/${branch}.patch");
   # The compiler's own test suite takes longer than building everything else.
   doCheck = false;
 }
