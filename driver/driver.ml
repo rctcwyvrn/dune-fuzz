@@ -6,19 +6,30 @@ external occurrence : unit -> int = "dune_fuzz_occurrence"
 external print_target : string -> unit = "dune_fuzz_print_target"
 external exit_now : int -> 'a = "dune_fuzz_exit_now"
 external set_coverage : bool -> unit = "dune_fuzz_set_coverage" [@@noalloc]
+external count_allocation : unit -> unit = "dune_fuzz_count_allocation"
+external judge_allocation : int -> int = "dune_fuzz_judge_allocation"
 external start : (string -> bool) -> unit = "dune_fuzz_start"
 
 let run_one prepare bytes =
   let result =
     Or_error.try_with_join ~backtrace:true (fun () ->
       let test = prepare bytes in
+      count_allocation ();
       set_coverage true;
       test ())
   in
   set_coverage false;
-  match result with
-  | Ok () -> true
-  | Error error ->
+  let allocation = judge_allocation (String.length bytes) in
+  match result, allocation with
+  | Ok (), 0 -> true
+  | Ok (), 1 ->
+    (* The Out_of_memory that this raised was caught. *)
+    Stdio.eprintf "No exception, but it asked for too much memory at once\n%!";
+    false
+  | Ok (), _ ->
+    Stdio.eprintf "No exception, but it allocated too much memory in total\n%!";
+    false
+  | Error error, _ ->
     Stdio.eprintf "%s\n%!" (Error.to_string_hum error);
     false
 ;;

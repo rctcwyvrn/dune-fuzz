@@ -11,7 +11,7 @@ You need nix with flakes. The first build takes long: it compiles OCaml and the 
     nix run .#base_test                                          # list the targets
     nix run .#base_test -- --target=test_enum.ml:608 -J -V 60    # fuzz one for 60 seconds
 
-What fails is in `fuzz-out/<target>/default/crashes`. Run it again to see why:
+What fails, or asks for far too much memory, is in `fuzz-out/<target>/default/crashes`. Run it again to see why:
 
     nix run .#base_test -- --target=test_enum.ml:608 fuzz-out/test_enum.ml_608/default/crashes/id*
 

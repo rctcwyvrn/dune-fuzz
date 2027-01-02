@@ -92,6 +92,25 @@ structures. String comparisons are seen everywhere, integers only in code with c
 
 It makes runs slower and the queue larger. With several fuzzers on a target, use it for one of them.
 
+### Runs that take too much memory
+
+A run also fails if it asks for far more memory than its input explains:
+
+- **At once:** an allocation over 64 MiB is refused, and OCaml raises `Out_of_memory` ("Out of memory"). This
+  finds lengths that are believed before they are checked. It fails the run even if the exception is caught.
+  `DUNE_FUZZ_MAX_ALLOCATION` sets another limit, in MiB.
+- **In total:** over 512 MiB, plus 4 KiB for each byte of the input, all that was allocated during the run,
+  freed or not. `DUNE_FUZZ_MAX_ALLOCATED` sets another, in MiB.
+
+0 turns either off. Only the property counts, not the generator, but that includes the harness's own model. With
+`DUNE_FUZZ_PRINT_ALLOCATION=1` a replay prints what each input took. Healthy runs of fifteen targets took at most
+1 MiB at once and 72 MB in total. If only the total is exceeded, the replay does not print the input's value.
+
+**Not covered: time.** Code that is slow without allocating only shows as a hang, after about a second. A limit on the CPU time of a run, scaled with the input, is a future plan if
+that turns out to be needed. It is left out because time varies with garbage collection and with what else the
+machine does, so that some failures would not replay. It should then be off by default, and count a failure only
+if it repeats.
+
 ## Use in other projects
 
 The README has an example.
@@ -180,8 +199,9 @@ such a harness only links as a fuzzer.
    with inline tests. `fuzzPackage` in `nix/default.nix` is the same for a packaged library.
 4. `driver/` is linked in before the tests. It sets the hook, picks the target by location, starts AFL++'s
    fork server there, and runs up to 100,000 inputs per process. `compare_stubs.c` is behind
-   `-r`, `feedback_stubs.c` counts the states that harnesses report, `state_stubs.c` and
-   `nix/explain-state.py` are behind `--state`, and `reports/` behind `--coverage`, `--diff` and `--search`.
+   `-r`, `allocation_stubs.c` limits memory, `feedback_stubs.c` counts the states that harnesses report,
+   `state_stubs.c` and `nix/explain-state.py` are behind `--state`, and `reports/` behind `--coverage`, `--diff`
+   and `--search`.
 5. `nix/fuzz.sh` is the `fuzz` command. It adds seeds, and `mutator/sequence.c` for targets that take a
    list of operations.
 
@@ -189,7 +209,8 @@ Easy to break:
 
 - The format of operation records is shared by `splittable_random.patch`, `mutator/sequence.c`,
   `driver/driver.ml` (`takes_sequence`) and the seed in `fuzz.sh`. Change them together.
-- `inject.py` lists the runtime functions that `driver/compare_stubs.c` wraps. Change them together.
+- `inject.py` lists the functions that `driver/compare_stubs.c` and `driver/allocation_stubs.c` wrap. Change them
+  together.
 - Compiler patches exist once per OCaml version. Change both and check both.
 - Never instrument the patched quickcheck packages: that rewards exploring generators.
   `janestreet.nix` refuses it.
@@ -268,7 +289,8 @@ It does not check that invalid JSON is refused.
   and the time.
 - Replay hangs one at a time under a memory limit (`ulimit -v`): some allocate many gigabytes.
 - A saved hang only means slower than about a second. Time it with a long limit and suspect the harness
-  first. `-t 200` avoids most false timeouts.
+  first. `fuzz` passes `-t 200` unless you give another `-t`: AFL++'s own choice can be 20 ms, and it does not
+  save most of the inputs that take longer.
 - `-m` limits address space, not memory use. Async harnesses need `-m 2048`; below that they die in ways
   that do not replay. `AFL_DEBUG_CHILD=1` shows the message.
 - For faster Async harnesses: `OCAMLRUNPARAM=M=200,o=400`. For stabler RPC ones: `b=0`.

@@ -3,7 +3,7 @@
  (public_name dune_fuzz_driver)
  (foreign_stubs
   (language c)
-  (names compare_stubs driver_stubs feedback_stubs state_stubs))
+  (names allocation_stubs compare_stubs driver_stubs feedback_stubs state_stubs))
  (c_library_flags
   (:include link_flags.sexp))
  (libraries base base_quickcheck ppx_inline_test.runtime-lib stdio))

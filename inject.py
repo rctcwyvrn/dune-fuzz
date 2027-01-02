@@ -28,8 +28,8 @@ DUNE = """\
   (-linkall -ccopt {wrap})))
 """
 
-# What the driver replaces: see driver_stubs.c and compare_stubs.c.
-WRAPPED = ["main"] + [
+# What the driver replaces: see driver_stubs.c, allocation_stubs.c and compare_stubs.c.
+WRAPPED = ["main", "malloc", "calloc", "realloc"] + [
     f"caml_{kind}_{function}"
     for kind in ("string", "bytes")
     for function in ("equal", "notequal", "compare")

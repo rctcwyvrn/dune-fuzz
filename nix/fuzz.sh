@@ -26,13 +26,14 @@ fuzzer=
 case $1 in
   fuzz_*) fuzzer=$1; shift ;;
 esac
-target= input= output= flags=
+target= input= output= timeout= flags=
 rest=()
 for arg; do
   case $arg in
     --target=*) target=${arg#--target=}; continue ;;
     -i*) input=1 ;;
     -o*) output=1 ;;
+    -t*) timeout=1 ;;
   esac
   case $arg in
     -*) flags=1 ;;
@@ -75,6 +76,9 @@ if [ -z "$input" ]; then
   head -c 64 /dev/zero > "$seeds/zeros"
   defaults+=(-i "$seeds")
 fi
+# By itself afl-fuzz picks as little as 20 ms, which ordinary inputs pass on a busy machine, and
+# it does not save most of those.
+[ -n "$timeout" ] || defaults+=(-t 200)
 # An empty DUNE_FUZZ_MUTATOR turns this off.
 if [ -n "${DUNE_FUZZ_MUTATOR-}" ] &&
   "$here/$fuzzer" "--target=$target" --takes-sequence > /dev/null 2>&1; then

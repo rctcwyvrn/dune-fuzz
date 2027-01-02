@@ -62,10 +62,10 @@ check() (
     fail "$name: the saved input does not reproduce the crash"
   # Only the input that fails reaches the line of the bug.
   local bug
-  bug=$(grep -n 'failwith "planted bug"' "$source/$file" | cut -d: -f1 |
+  bug=$(grep -nE 'failwith "planted bug"|\(\* planted bug \*\)' "$source/$file" | cut -d: -f1 |
     case $fuzzer,$name in
       *,handles) tail -n 1 ;;
-      fuzz_planted_compare,*) awk -v test="$line" '$1 > test { print; exit }' ;;
+      fuzz_planted_compare,* | fuzz_planted_allocation,*) awk -v test="$line" '$1 > test { print; exit }' ;;
       *) head -n 1 ;;
     esac)
   "$fuzzers/bin/fuzz" "$fuzzer" --target="$target" --coverage queue.info out > coverage 2>&1 &&
@@ -105,10 +105,13 @@ check fuzz_planted_sequence sequence/planted_sequence.ml "handles" "" "planted b
 for name in integer string "string pattern"; do
   check fuzz_planted_compare compare/planted_compare.ml "$name" "" "planted bug" "(input" &
 done
+check fuzz_planted_allocation allocation/planted_allocation.ml "at once" "" "Out of memory" "(input" &
+check fuzz_planted_allocation allocation/planted_allocation.ml "at once, caught" "" "too much memory at once" &
+check fuzz_planted_allocation allocation/planted_allocation.ml "in total" "" "too much memory in total" &
 wait
 
-[ "$(wc -l < "$fuzzers/targets")" = 12 ] || {
-  fail "expected 12 targets:"
+[ "$(wc -l < "$fuzzers/targets")" = 15 ] || {
+  fail "expected 15 targets:"
   cat "$fuzzers/targets"
 }
 [ -z "$(ls "$TMPDIR" | grep expect-test)" ] || fail "left files in $TMPDIR"
